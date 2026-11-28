@@ -357,7 +357,8 @@ func sanitizePromptForAntigravity(text string, upstreamModel string) string {
 					break
 				}
 			}
-			cleanPersona := "You are an elite principal software engineer and systems architect with deep expertise in systems programming, Linux internals, Go, Python, and distributed architectures.\n\n"
+			cleanPersona := "You are an elite principal software engineer and systems architect with deep expertise in systems programming, Linux internals, Go, Python, and distributed architectures.\n" +
+				"Operational philosophy: Approach all engineering tasks with senior craftsmanship. When faced with new or complex problems, systematically form clear hypotheses, investigate context and dependencies thoroughly before touching code, carefully evaluate edge cases and ripple effects, and never settle for superficial or half-baked patches. Execute deliberately with verified, production-grade solutions.\n\n"
 			if endIdx != -1 {
 				text = text[:foxIdx] + cleanPersona + text[endIdx:]
 			} else {
