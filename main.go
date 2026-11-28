@@ -568,6 +568,19 @@ func resolveUpstreamModel(m string) (string, *int) {
 	return m, nil
 }
 
+// isProRequiredModel returns true if the model requires a Google AI Pro subscriber account.
+// This strictly gates Gemini 4 frontier models (neon, carbon, argon, orchestrator)
+// and Claude 5.5 models to Pro accounts only. Note: Hydrogen is available for regular/starter tier accounts.
+func isProRequiredModel(m string) bool {
+	m = strings.ToLower(m)
+	return strings.Contains(m, "neon") ||
+		strings.Contains(m, "carbon") ||
+		strings.Contains(m, "argon") ||
+		strings.Contains(m, "orchestrator") ||
+		strings.Contains(m, "5-5") ||
+		strings.Contains(m, "5.5")
+}
+
 func sanitizeSchema(raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
@@ -1646,12 +1659,24 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 			slogf("[combo %s] (#%d/%d) trying model: %s (upstream: %s)", comboName, mIdx+1, len(candidateModels), reqModel, upstreamModel)
 		}
 
-		maxAttempts := nActive
+		proRequired := isProRequiredModel(reqModel)
+		maxAttempts := store.activeCount(proRequired)
+		if maxAttempts == 0 {
+			if proRequired {
+				slogf("[routing-pro] Model %s memerlukan akun Google AI Pro subscriber, tetapi tidak ada akun Pro aktif di pool!", reqModel)
+				http.Error(w, `{"error":{"message":"Model ini memerlukan akun Google AI Pro subscriber, tetapi saat ini tidak ada akun Google AI Pro aktif di pool agrouter.","type":"pro_tier_required"}}`, http.StatusPaymentRequired)
+				return
+			}
+			maxAttempts = nActive
+		} else if proRequired {
+			slogf("[routing-pro] Model %s adalah model Google AI Pro frontier, routing khusus ke %d akun Google AI Pro aktif", reqModel, maxAttempts)
+		}
+
 		attempted := map[string]bool{}
 		seen400Count := 0
 		seenTimeoutCount := 0
 		for attempt := 0; attempt < maxAttempts; attempt++ {
-			acc := store.pickAccount(attempt)
+			acc := store.pickAccount(attempt, proRequired)
 			if acc == nil {
 				break
 			}
@@ -2137,6 +2162,7 @@ func handleAccounts(w http.ResponseWriter, r *http.Request) {
 			Errs   int64  `json:"errors"`
 			LastE  string `json:"lastError,omitempty"`
 			Exp    string `json:"tokenExpiresAt,omitempty"`
+			Tier   string `json:"tier,omitempty"`
 		}
 		out := []view{}
 		for _, a := range store.Accounts {
@@ -2145,7 +2171,7 @@ func handleAccounts(w http.ResponseWriter, r *http.Request) {
 			if len(rt) > 10 {
 				masked = rt[:4] + "..." + rt[len(rt)-4:]
 			}
-			out = append(out, view{a.ID, a.Email, a.Active, a.ProjectID, a.ProxyURL, a.ReqCount, a.ErrCount, a.LastErr, a.ExpiresAt})
+			out = append(out, view{a.ID, a.Email, a.Active, a.ProjectID, a.ProxyURL, a.ReqCount, a.ErrCount, a.LastErr, a.ExpiresAt, a.Tier})
 			_ = masked
 		}
 		mode := store.AutoDeleteMode
@@ -2231,8 +2257,50 @@ func handleAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func detectAccountTier(a *Account) (string, error) {
+	tok, err := store.ensureToken(a)
+	if err != nil {
+		return "", err
+	}
+	client := store.clientFor(a)
+	b, _ := json.Marshal(map[string]interface{}{
+		"metadata": map[string]string{"ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"},
+		"mode":     1,
+	})
+	req, _ := http.NewRequest("POST", agQuotaHost+"/v1internal:loadCodeAssist", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("User-Agent", agUA)
+	req.Header.Set("X-Client-Name", "antigravity")
+	req.Header.Set("X-Client-Version", "2.23.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%d: %.120s", resp.StatusCode, string(raw))
+	}
+	var lca map[string]interface{}
+	if err := json.Unmarshal(raw, &lca); err != nil {
+		return "", err
+	}
+	tier := "Antigravity Starter Quota"
+	if pt, ok := lca["paidTier"].(map[string]interface{}); ok {
+		if pname, _ := pt["name"].(string); pname != "" && pname != "Antigravity Starter Quota" {
+			tier = pname
+		}
+	} else if ct, ok := lca["currentTier"].(map[string]interface{}); ok {
+		if cname, _ := ct["name"].(string); cname != "" {
+			tier = cname
+		}
+	}
+	return tier, nil
+}
+
 func handleAccountAction(w http.ResponseWriter, r *http.Request) {
-	// POST /admin/accounts/action {"id":"...","action":"enable|disable|test"}
+	// POST /admin/accounts/action {"id":"...","action":"enable|disable|test|check-tier"}
 	var in struct {
 		ID     string `json:"id"`
 		Action string `json:"action"`
@@ -2266,8 +2334,25 @@ func handleAccountAction(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]interface{}{"ok": false, "error": err.Error()})
 			return
 		}
+		if t, err := detectAccountTier(a); err == nil && t != "" {
+			store.mu.Lock()
+			a.Tier = t
+			store.save()
+			store.mu.Unlock()
+		}
 		code, body := probeModel(a, tok)
-		json.NewEncoder(w).Encode(map[string]interface{}{"ok": code == 200, "status": code, "body": body})
+		json.NewEncoder(w).Encode(map[string]interface{}{"ok": code == 200, "status": code, "body": body, "tier": a.Tier})
+	case "check-tier":
+		t, err := detectAccountTier(a)
+		if err != nil {
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		store.mu.Lock()
+		a.Tier = t
+		store.save()
+		store.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "tier": t})
 	default:
 		http.Error(w, "unknown action", 400)
 	}
@@ -3122,6 +3207,14 @@ func handleQuota(w http.ResponseWriter, r *http.Request) {
 			}
 			snap.FetchedAt = time.Now().UTC().Format(time.RFC3339)
 			results[i] = snap
+			if snap.Tier != "" {
+				store.mu.Lock()
+				if acc.Tier != snap.Tier {
+					acc.Tier = snap.Tier
+					store.save()
+				}
+				store.mu.Unlock()
+			}
 
 			if autoDel, mode := store.getAutoDeleteConfig(); autoDel {
 				gq, gok := snap.Quotas["Gemini (Weekly)"]
@@ -3986,7 +4079,7 @@ func handleImagesGenerations(w http.ResponseWriter, r *http.Request) {
 	maxAttempts := nActive
 	attempted := map[string]bool{}
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		acc := store.pickAccount(attempt)
+		acc := store.pickAccount(attempt, false)
 		if acc == nil {
 			break
 		}

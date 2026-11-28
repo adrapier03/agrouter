@@ -31,6 +31,16 @@ type Account struct {
 	LastUsedAt  string `json:"lastUsedAt,omitempty"`
 	ReqCount    int64  `json:"requestCount"`
 	ErrCount    int64  `json:"errorCount"`
+	Tier        string `json:"tier,omitempty"`
+}
+
+// IsPro returns true if the account is a Google AI Pro or Ultra subscriber.
+func (a *Account) IsPro() bool {
+	if a == nil {
+		return false
+	}
+	t := strings.ToLower(a.Tier)
+	return strings.Contains(t, "pro") || strings.Contains(t, "ultra")
 }
 
 // APIKey authenticates /v1 calls. nil store.APIKeys or empty list = open access.
@@ -264,12 +274,8 @@ func newID() string {
 }
 
 // pickAccount returns an active account based on the configured AccountRouting strategy.
-// In "round-robin" mode: advances cursor to next active account on every call.
-// In "sticky" mode:
-//   - If attempt == 0: reuses current account at cursor if active and within StickyCallLimit (if > 0).
-//   - If StickyCallLimit > 0 and stickyCalls >= StickyCallLimit: advances to next active account, resets stickyCalls.
-//   - On retry (attempt > 0) or if current account is inactive: advances to next active account, resets stickyCalls.
-func (s *Store) pickAccount(attempt int) *Account {
+// If proOnly is true, only accounts matching IsPro() (Google AI Pro subscriber) will be picked.
+func (s *Store) pickAccount(attempt int, proOnly bool) *Account {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := len(s.Accounts)
@@ -282,18 +288,27 @@ func (s *Store) pickAccount(attempt int) *Account {
 		strategy = "round-robin"
 	}
 
-	// In sticky mode on first attempt: reuse current account if active and within limit
+	matches := func(a *Account) bool {
+		if a == nil || !a.Active {
+			return false
+		}
+		if proOnly && !a.IsPro() {
+			return false
+		}
+		return true
+	}
+
+	// In sticky mode on first attempt: reuse current account if active, matches filter, and within limit
 	if strategy == "sticky" && attempt == 0 {
 		idx := s.rr % n
 		if idx < 0 {
 			idx += n
 		}
 		a := s.Accounts[idx]
-		if a.Active {
+		if matches(a) {
 			if s.StickyCallLimit <= 0 || s.stickyCalls < s.StickyCallLimit {
 				return a
 			}
-			// Limit reached: advance to next account
 			s.stickyCalls = 0
 		} else {
 			s.stickyCalls = 0
@@ -304,7 +319,7 @@ func (s *Store) pickAccount(attempt int) *Account {
 	for i := 0; i < n; i++ {
 		s.rr = (s.rr + 1) % n
 		a := s.Accounts[s.rr]
-		if a.Active {
+		if matches(a) {
 			s.stickyCalls = 0
 			return a
 		}
@@ -312,9 +327,25 @@ func (s *Store) pickAccount(attempt int) *Account {
 	return nil
 }
 
+// activeCount returns the number of active accounts, optionally filtered by proOnly.
+func (s *Store) activeCount(proOnly bool) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, a := range s.Accounts {
+		if a.Active {
+			if proOnly && !a.IsPro() {
+				continue
+			}
+			count++
+		}
+	}
+	return count
+}
+
 // pickRoundRobin returns the next active account (wrapper for pickAccount).
 func (s *Store) pickRoundRobin() *Account {
-	return s.pickAccount(0)
+	return s.pickAccount(0, false)
 }
 
 func (s *Store) byID(id string) *Account {

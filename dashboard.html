@@ -28,6 +28,8 @@ tr:last-child td{border-bottom:none}
 .badge{display:inline-block; padding:2px 8px; border-radius:10px; font-size:11px; font-weight:700}
 .b-on{background:#1d2b13; color:var(--lime); border:1px solid #3a5518}
 .b-off{background:#2b1616; color:var(--red); border:1px solid #552222}
+.b-pro{background:#38260c; color:#fbbf24; border:1px solid #78480d}
+.b-free{background:#182230; color:#94a3b8; border:1px solid #28394e}
 .b-err{color:var(--red); font-size:11px; display:block; max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 button{background:var(--panel2); color:var(--tx); border:1px solid var(--line); border-radius:6px; padding:4px 10px; cursor:pointer; font:inherit; font-size:12px}
 button:hover{border-color:var(--blue)}
@@ -308,7 +310,7 @@ button.test:disabled{opacity:.5; cursor:wait}
     <table>
       <thead><tr>
         <th style="width:36px;text-align:center"><input type="checkbox" id="check-all" onchange="toggleSelectAll(this)" title="Pilih Semua"></th>
-        <th>akun</th><th>status</th><th>proxy</th><th>req / err</th><th>token exp</th><th>aksi</th>
+        <th>akun</th><th>status</th><th>tier</th><th>proxy</th><th>req / err</th><th>token exp</th><th>aksi</th>
       </tr></thead>
       <tbody id="rows"></tbody>
     </table>
@@ -704,8 +706,10 @@ async function load(){
     const autoDelBg = autoDeleteEnabled ? '#1d2b13' : 'var(--panel)';
     const autoDelBorder = autoDeleteEnabled ? '#3a5518' : 'var(--line)';
     const modeTag = autoDeleteMode === 'both' ? 'both (gemini+claude)' : autoDeleteMode === 'claude' ? 'claude-only' : 'gemini-only';
+    const pros = data.accounts.filter(a => a.tier && (a.tier.toLowerCase().includes('pro') || a.tier.toLowerCase().includes('ultra'))).length;
     $('stats').innerHTML = `
       <div class="stat ok"><div class="v">${active}/${total}</div><div class="k">aktif</div></div>
+      <div class="stat ${pros>0?'ok':''}"><div class="v" style="color:${pros>0?'#fbbf24':''}">${pros}</div><div class="k">pro tier</div></div>
       <div class="stat"><div class="v">${reqs}</div><div class="k">requests</div></div>
       <div class="stat ${errs>0?'err':''}"><div class="v">${errs}</div><div class="k">errors</div></div>
       <div class="stat" style="border-color:${routingBorder};background:${routingBg};user-select:none" title="Klik untuk mengganti strategi rotasi akun (Round-Robin vs Sticky). Klik 'set limit' untuk batas pemakaian per akun.">
@@ -719,13 +723,19 @@ async function load(){
         <div class="v" style="color:${autoDelColor}">${autoDeleteEnabled ? 'ON' : 'OFF'}</div>
         <div class="k">auto-hapus (${modeTag})</div>
       </div>`;
-    $('rows').innerHTML = data.accounts.map(a => `
+    $('rows').innerHTML = data.accounts.map(a => {
+      const isPro = a.tier && (a.tier.toLowerCase().includes('pro') || a.tier.toLowerCase().includes('ultra'));
+      const tierBadge = isPro 
+        ? `<span class="badge b-pro" title="${esc(a.tier)}">⚡ PRO</span>` 
+        : `<span class="badge b-free" title="${esc(a.tier || 'Starter Quota')}">FREE</span>`;
+      return `
       <tr>
         <td style="text-align:center;vertical-align:middle"><input type="checkbox" class="acc-check" value="${a.id}" onchange="updateSelectedCount()"></td>
         <td><span class="email">${esc(a.email)||'<span class=mut>(tanpa email)</span>'}</span>
             <div class="proj">${esc(a.projectId)}</div></td>
         <td><span class="badge ${a.active?'b-on':'b-off'}">${a.active?'ACTIVE':'OFF'}</span>
             ${a.lastError?`<span class="b-err" title="${esc(a.lastError)}">${esc(a.lastError.slice(0,90))}</span>`:''}</td>
+        <td>${tierBadge}</td>
         <td>${renderAccountProxySelect(a)}</td>
         <td>${a.requests} / <span style="color:${a.errors?'var(--red)':'var(--dim)'}">${a.errors}</span></td>
         <td class="mut">${a.tokenExpiresAt ? new Date(a.tokenExpiresAt).toLocaleTimeString() : '—'}</td>
@@ -734,7 +744,8 @@ async function load(){
           <button onclick="toggleAcc('${a.id}','${a.active?'disable':'enable'}')">${a.active?'off':'on'}</button>
           <button class="danger" onclick="delAcc('${a.id}')">hapus</button>
         </td>
-      </tr>`).join('');
+      </tr>`;
+    }).join('');
     updateSelectedCount();
     checkGSuiteStatus();
   } catch(e){ if (e.message!=='unauthorized') toast('load gagal: '+e.message, true); }
