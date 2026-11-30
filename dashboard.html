@@ -308,7 +308,6 @@ button.test:disabled{opacity:.5; cursor:wait}
       <div style="display:flex;align-items:center;gap:6px">
         <select id="batch-proxy-select" style="background:var(--bg);border:1px solid var(--line);border-radius:6px;color:var(--tx);padding:4px 8px;font:inherit;font-size:12px"></select>
         <button onclick="batchAssignProxy()" style="background:var(--panel2);font-weight:700">Pasang Proxy</button>
-        <button onclick="batchRotateProxy()" style="background:#16221d;color:var(--lime);border:1px solid #2b4535;font-weight:700" title="Distribusi 1-to-1 (rotate) dari Proxy Pool untuk akun terpilih">🔄 Rotate Pool (1:1)</button>
       </div>
       <button onclick="batchAction('delete')" class="danger" style="margin-left:auto">🗑 Hapus Terpilih</button>
     </div>
@@ -1279,6 +1278,10 @@ async function batchAssignProxy() {
     return;
   }
   let val = $('batch-proxy-select').value;
+  if (val === '__rotate__') {
+    await batchRotateProxy();
+    return;
+  }
   if (val === '__custom__') {
     const custom = prompt('Masukkan Proxy URL lengkap (http://user:pass@host:port):');
     if (!custom) return;
@@ -1352,6 +1355,7 @@ function updateProxySelects() {
   const batchSel = $('batch-proxy-select');
   if (batchSel) {
     let opts = `<option value="">-- Pilih Proxy untuk Dipasang --</option>
+                <option value="__rotate__">🔄 One-to-One (Rotate dari Proxy Pool)</option>
                 <option value="">(Lepas Proxy / Direct)</option>`;
     list.forEach(p => {
       opts += `<option value="${esc(p.url)}">🌐 ${esc(p.name)} (${esc(cleanHost(p.url))})</option>`;
