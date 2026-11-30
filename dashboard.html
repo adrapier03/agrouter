@@ -297,6 +297,10 @@ button.test:disabled{opacity:.5; cursor:wait}
     </div>
 
     <div class="stats" id="stats"></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+      <div style="font-size:11px;color:var(--dim)">Urutan daftar akun menentukan prioritas rotasi (Round-Robin / Sticky). Gunakan ▲ ▼ untuk menaik/turunkan akun.</div>
+      <button onclick="autoRotateAllProxies()" style="background:#16221d;color:var(--lime);border:1px solid #2b4535;font-weight:700" title="Pasang semua proxy dari Proxy Pool secara otomatis 1-to-1 (rotate) ke seluruh akun">🔄 Auto Proxy 1:1 (Semua Akun)</button>
+    </div>
     <div id="batch-bar" style="display:none;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--lime);border-radius:8px;padding:10px 14px;margin-bottom:12px;align-items:center;gap:10px;flex-wrap:wrap">
       <span id="batch-count" style="font-size:12px;font-weight:700;color:var(--lime)">0 akun dipilih</span>
       <button onclick="batchAction('enable')" style="background:#1d2b13;color:var(--lime);border:1px solid #3a5518">Aktifkan (ON)</button>
@@ -304,6 +308,7 @@ button.test:disabled{opacity:.5; cursor:wait}
       <div style="display:flex;align-items:center;gap:6px">
         <select id="batch-proxy-select" style="background:var(--bg);border:1px solid var(--line);border-radius:6px;color:var(--tx);padding:4px 8px;font:inherit;font-size:12px"></select>
         <button onclick="batchAssignProxy()" style="background:var(--panel2);font-weight:700">Pasang Proxy</button>
+        <button onclick="batchRotateProxy()" style="background:#16221d;color:var(--lime);border:1px solid #2b4535;font-weight:700" title="Distribusi 1-to-1 (rotate) dari Proxy Pool untuk akun terpilih">🔄 Rotate Pool (1:1)</button>
       </div>
       <button onclick="batchAction('delete')" class="danger" style="margin-left:auto">🗑 Hapus Terpilih</button>
     </div>
@@ -723,11 +728,13 @@ async function load(){
         <div class="v" style="color:${autoDelColor}">${autoDeleteEnabled ? 'ON' : 'OFF'}</div>
         <div class="k">auto-hapus (${modeTag})</div>
       </div>`;
-    $('rows').innerHTML = data.accounts.map(a => {
+    $('rows').innerHTML = data.accounts.map((a, idx, arr) => {
       const isPro = a.tier && (a.tier.toLowerCase().includes('pro') || a.tier.toLowerCase().includes('ultra'));
       const tierBadge = isPro 
         ? `<span class="badge b-pro" title="${esc(a.tier)}">⚡ PRO</span>` 
         : `<span class="badge b-free" title="${esc(a.tier || 'Starter Quota')}">FREE</span>`;
+      const isFirst = idx === 0;
+      const isLast = idx === arr.length - 1;
       return `
       <tr>
         <td style="text-align:center;vertical-align:middle"><input type="checkbox" class="acc-check" value="${a.id}" onchange="updateSelectedCount()"></td>
@@ -739,7 +746,9 @@ async function load(){
         <td>${renderAccountProxySelect(a)}</td>
         <td>${a.requests} / <span style="color:${a.errors?'var(--red)':'var(--dim)'}">${a.errors}</span></td>
         <td class="mut">${a.tokenExpiresAt ? new Date(a.tokenExpiresAt).toLocaleTimeString() : '—'}</td>
-        <td>
+        <td style="white-space:nowrap">
+          <button onclick="moveAcc('${a.id}','move-up')" ${isFirst?'disabled style="opacity:.35;cursor:default"':''} title="Naikkan urutan">▲</button>
+          <button onclick="moveAcc('${a.id}','move-down')" ${isLast?'disabled style="opacity:.35;cursor:default"':''} title="Turunkan urutan">▼</button>
           <button class="test" onclick="testAcc('${a.id}',this)">test</button>
           <button onclick="toggleAcc('${a.id}','${a.active?'disable':'enable'}')">${a.active?'off':'on'}</button>
           <button class="danger" onclick="delAcc('${a.id}')">hapus</button>
@@ -754,6 +763,15 @@ async function load(){
 async function toggleAcc(id, action){
   await api('/admin/accounts/action', {method:'POST', body: JSON.stringify({id, action})});
   toast(action==='enable'?'akun ON':'akun OFF'); load();
+}
+async function moveAcc(id, action){
+  try {
+    const r = await api('/admin/accounts/action', {method:'POST', body: JSON.stringify({id, action})});
+    const j = await r.json();
+    if (j.ok && j.moved) {
+      load();
+    }
+  } catch(e){ toast('gagal pindah urutan: '+e.message, true); }
 }
 async function delAcc(id){
   if (!confirm('hapus akun ini?')) return;
@@ -1278,6 +1296,51 @@ async function batchAssignProxy() {
       loadProxies();
     } else {
       toast('Gagal pasang proxy: ' + (j.error || 'unknown'), true);
+    }
+  } catch(e) {
+    toast('Error: ' + e.message, true);
+  }
+}
+
+async function batchRotateProxy() {
+  const cbs = document.querySelectorAll('.acc-check:checked');
+  const ids = Array.from(cbs).map(cb => cb.value);
+  if (ids.length === 0) {
+    toast('Pilih minimal 1 akun terlebih dahulu!', true);
+    return;
+  }
+  try {
+    const r = await api('/admin/accounts/proxy-rotate', {
+      method: 'POST',
+      body: JSON.stringify({ accountIds: ids })
+    });
+    const j = await r.json();
+    if (j.ok) {
+      toast(`Auto-rotate 1:1 berhasil: ${j.updated} akun dipasangkan dari ${j.poolSize} proxy pool`);
+      load();
+      loadProxies();
+    } else {
+      toast('Gagal rotate proxy: ' + (j.error || 'unknown'), true);
+    }
+  } catch(e) {
+    toast('Error: ' + e.message, true);
+  }
+}
+
+async function autoRotateAllProxies() {
+  if (!confirm('Pasang proxy dari Proxy Pool secara otomatis 1-to-1 (rotate) ke SEMUA akun?')) return;
+  try {
+    const r = await api('/admin/accounts/proxy-rotate', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+    const j = await r.json();
+    if (j.ok) {
+      toast(`Auto-rotate 1:1 berhasil: ${j.updated} akun dipasangkan dari ${j.poolSize} proxy pool`);
+      load();
+      loadProxies();
+    } else {
+      toast('Gagal rotate proxy: ' + (j.error || 'unknown'), true);
     }
   } catch(e) {
     toast('Error: ' + e.message, true);

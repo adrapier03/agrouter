@@ -2353,6 +2353,10 @@ func handleAccountAction(w http.ResponseWriter, r *http.Request) {
 		store.save()
 		store.mu.Unlock()
 		json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "tier": t})
+	case "move-up", "move-down", "move-top", "move-bottom":
+		dir := strings.TrimPrefix(in.Action, "move-")
+		moved := store.moveAccount(in.ID, dir)
+		json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "moved": moved})
 	default:
 		http.Error(w, "unknown action", 400)
 	}
@@ -2781,6 +2785,32 @@ func handleAccountSetProxy(w http.ResponseWriter, r *http.Request) {
 	} else {
 		http.Error(w, `{"error":"account not found"}`, http.StatusNotFound)
 	}
+}
+
+func handleAccountRotateProxy(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+	var in struct {
+		AccountIDs []string `json:"accountIds"`
+	}
+	// Body is optional; empty body rotates all accounts.
+	_ = json.NewDecoder(r.Body).Decode(&in)
+
+	cnt, poolSize := store.rotateAccountsProxy(in.AccountIDs)
+	if poolSize == 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"ok":false,"error":"proxy pool kosong, tambahkan proxy di menu Proxy Pool terlebih dahulu"}`))
+		return
+	}
+	slogf("[account-proxy] Auto-rotate 1-to-1 (%d akun dari %d proxy pool)", cnt, poolSize)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":       true,
+		"updated":  cnt,
+		"poolSize": poolSize,
+	})
 }
 
 // probeModel sends a tiny generateContent to verify the account end-to-end.
@@ -4327,6 +4357,7 @@ func main() {
 	mux.HandleFunc("/admin/proxies", adminAuth(handleProxies))
 	mux.HandleFunc("/admin/proxies/test", adminAuth(handleProxiesTest))
 	mux.HandleFunc("/admin/accounts/proxy", adminAuth(handleAccountSetProxy))
+	mux.HandleFunc("/admin/accounts/proxy-rotate", adminAuth(handleAccountRotateProxy))
 	mux.HandleFunc("/admin/oauth/authorize", adminAuth(handleOAuthAuthorize))
 	mux.HandleFunc("/admin/oauth/exchange", adminAuth(handleOAuthExchange))
 	mux.HandleFunc("/admin/quota", adminAuth(handleQuota))

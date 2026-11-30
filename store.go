@@ -590,6 +590,82 @@ func (s *Store) setAccountsBatchProxy(accountIDs []string, proxyURL string) int 
 	return cnt
 }
 
+func (s *Store) moveAccount(id string, dir string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := -1
+	for i, a := range s.Accounts {
+		if a.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	n := len(s.Accounts)
+	switch dir {
+	case "up":
+		if idx == 0 {
+			return false
+		}
+		s.Accounts[idx], s.Accounts[idx-1] = s.Accounts[idx-1], s.Accounts[idx]
+	case "down":
+		if idx >= n-1 {
+			return false
+		}
+		s.Accounts[idx], s.Accounts[idx+1] = s.Accounts[idx+1], s.Accounts[idx]
+	case "top":
+		if idx == 0 {
+			return false
+		}
+		acc := s.Accounts[idx]
+		copy(s.Accounts[1:idx+1], s.Accounts[0:idx])
+		s.Accounts[0] = acc
+	case "bottom":
+		if idx >= n-1 {
+			return false
+		}
+		acc := s.Accounts[idx]
+		copy(s.Accounts[idx:n-1], s.Accounts[idx+1:n])
+		s.Accounts[n-1] = acc
+	default:
+		return false
+	}
+	s.save()
+	return true
+}
+
+func (s *Store) rotateAccountsProxy(accountIDs []string) (int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	poolSize := len(s.ProxyPools)
+	if poolSize == 0 {
+		return 0, 0
+	}
+	var targetMap map[string]bool
+	if len(accountIDs) > 0 {
+		targetMap = make(map[string]bool, len(accountIDs))
+		for _, id := range accountIDs {
+			targetMap[id] = true
+		}
+	}
+	cnt := 0
+	poolIdx := 0
+	for _, a := range s.Accounts {
+		if targetMap != nil && !targetMap[a.ID] && !targetMap[a.Email] {
+			continue
+		}
+		a.ProxyURL = strings.TrimSpace(s.ProxyPools[poolIdx%poolSize].URL)
+		poolIdx++
+		cnt++
+	}
+	if cnt > 0 {
+		s.save()
+	}
+	return cnt, poolSize
+}
+
 // =====================================================================
 // OAuth — antigravity client from 9router bundle (chunks/2573.js)
 // =====================================================================
