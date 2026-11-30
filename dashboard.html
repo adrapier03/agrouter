@@ -297,10 +297,7 @@ button.test:disabled{opacity:.5; cursor:wait}
     </div>
 
     <div class="stats" id="stats"></div>
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
-      <div style="font-size:11px;color:var(--dim)">Urutan daftar akun menentukan prioritas rotasi (Round-Robin / Sticky). Gunakan ▲ ▼ untuk menaik/turunkan akun.</div>
-      <button onclick="autoRotateAllProxies()" style="background:#16221d;color:var(--lime);border:1px solid #2b4535;font-weight:700" title="Pasang semua proxy dari Proxy Pool secara otomatis 1-to-1 (rotate) ke seluruh akun">🔄 Auto Proxy 1:1 (Semua Akun)</button>
-    </div>
+    <div style="font-size:11px;color:var(--dim);margin-bottom:10px">Urutan daftar akun menentukan prioritas rotasi (Round-Robin / Sticky). Gunakan ▲ ▼ untuk menaik/turunkan akun.</div>
     <div id="batch-bar" style="display:none;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--lime);border-radius:8px;padding:10px 14px;margin-bottom:12px;align-items:center;gap:10px;flex-wrap:wrap">
       <span id="batch-count" style="font-size:12px;font-weight:700;color:var(--lime)">0 akun dipilih</span>
       <button onclick="batchAction('enable')" style="background:#1d2b13;color:var(--lime);border:1px solid #3a5518">Aktifkan (ON)</button>
@@ -1316,26 +1313,6 @@ async function batchRotateProxy() {
     const r = await api('/admin/accounts/proxy-rotate', {
       method: 'POST',
       body: JSON.stringify({ accountIds: ids })
-    });
-    const j = await r.json();
-    if (j.ok) {
-      toast(`Auto-rotate 1:1 berhasil: ${j.updated} akun dipasangkan dari ${j.poolSize} proxy pool`);
-      load();
-      loadProxies();
-    } else {
-      toast('Gagal rotate proxy: ' + (j.error || 'unknown'), true);
-    }
-  } catch(e) {
-    toast('Error: ' + e.message, true);
-  }
-}
-
-async function autoRotateAllProxies() {
-  if (!confirm('Pasang proxy dari Proxy Pool secara otomatis 1-to-1 (rotate) ke SEMUA akun?')) return;
-  try {
-    const r = await api('/admin/accounts/proxy-rotate', {
-      method: 'POST',
-      body: JSON.stringify({})
     });
     const j = await r.json();
     if (j.ok) {
