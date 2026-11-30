@@ -568,17 +568,22 @@ func resolveUpstreamModel(m string) (string, *int) {
 	return m, nil
 }
 
-// isProRequiredModel returns true if the model requires a Google AI Pro subscriber account.
-// This strictly gates Gemini 4 frontier models (neon, carbon, argon, orchestrator)
-// and Claude 5.5 models to Pro accounts only. Note: Hydrogen is available for regular/starter tier accounts.
-func isProRequiredModel(m string) bool {
+// requiredAccountTier returns "pro" for models exclusive to Google AI Pro/Ultra,
+// "free" for legacy models deprecated on Pro (e.g. Claude 4.6), or "" for any tier.
+func requiredAccountTier(m string) string {
 	m = strings.ToLower(m)
-	return strings.Contains(m, "neon") ||
+	if strings.Contains(m, "neon") ||
 		strings.Contains(m, "carbon") ||
 		strings.Contains(m, "argon") ||
 		strings.Contains(m, "orchestrator") ||
 		strings.Contains(m, "5-5") ||
-		strings.Contains(m, "5.5")
+		strings.Contains(m, "5.5") {
+		return "pro"
+	}
+	if strings.Contains(m, "4-6") || strings.Contains(m, "4.6") {
+		return "free"
+	}
+	return ""
 }
 
 func sanitizeSchema(raw json.RawMessage) json.RawMessage {
@@ -1659,24 +1664,34 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 			slogf("[combo %s] (#%d/%d) trying model: %s (upstream: %s)", comboName, mIdx+1, len(candidateModels), reqModel, upstreamModel)
 		}
 
-		proRequired := isProRequiredModel(reqModel)
-		maxAttempts := store.activeCount(proRequired)
+		tierFilter := requiredAccountTier(upstreamModel)
+		if tierFilter == "" {
+			tierFilter = requiredAccountTier(reqModel)
+		}
+		maxAttempts := store.activeCount(tierFilter)
 		if maxAttempts == 0 {
-			if proRequired {
+			if tierFilter == "pro" {
 				slogf("[routing-pro] Model %s memerlukan akun Google AI Pro subscriber, tetapi tidak ada akun Pro aktif di pool!", reqModel)
 				http.Error(w, `{"error":{"message":"Model ini memerlukan akun Google AI Pro subscriber, tetapi saat ini tidak ada akun Google AI Pro aktif di pool agrouter.","type":"pro_tier_required"}}`, http.StatusPaymentRequired)
 				return
 			}
+			if tierFilter == "free" {
+				slogf("[routing-free] Model %s hanya tersedia di akun tier Free, tetapi tidak ada akun Free aktif di pool!", reqModel)
+				http.Error(w, `{"error":{"message":"Model ini hanya tersedia untuk akun tier Free/Starter, tetapi saat ini tidak ada akun Free aktif di pool agrouter.","type":"free_tier_required"}}`, http.StatusServiceUnavailable)
+				return
+			}
 			maxAttempts = nActive
-		} else if proRequired {
+		} else if tierFilter == "pro" {
 			slogf("[routing-pro] Model %s adalah model Google AI Pro frontier, routing khusus ke %d akun Google AI Pro aktif", reqModel, maxAttempts)
+		} else if tierFilter == "free" {
+			slogf("[routing-free] Model %s adalah model tier Free, routing khusus ke %d akun Free aktif", reqModel, maxAttempts)
 		}
 
 		attempted := map[string]bool{}
 		seen400Count := 0
 		seenTimeoutCount := 0
 		for attempt := 0; attempt < maxAttempts; attempt++ {
-			acc := store.pickAccount(attempt, proRequired)
+			acc := store.pickAccount(attempt, tierFilter)
 			if acc == nil {
 				break
 			}
@@ -4109,7 +4124,7 @@ func handleImagesGenerations(w http.ResponseWriter, r *http.Request) {
 	maxAttempts := nActive
 	attempted := map[string]bool{}
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		acc := store.pickAccount(attempt, false)
+		acc := store.pickAccount(attempt, "")
 		if acc == nil {
 			break
 		}

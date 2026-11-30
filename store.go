@@ -274,8 +274,8 @@ func newID() string {
 }
 
 // pickAccount returns an active account based on the configured AccountRouting strategy.
-// If proOnly is true, only accounts matching IsPro() (Google AI Pro subscriber) will be picked.
-func (s *Store) pickAccount(attempt int, proOnly bool) *Account {
+// tierFilter can be "pro" (only Pro/Ultra), "free" (only non-Pro), or "" (any active account).
+func (s *Store) pickAccount(attempt int, tierFilter string) *Account {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := len(s.Accounts)
@@ -292,7 +292,10 @@ func (s *Store) pickAccount(attempt int, proOnly bool) *Account {
 		if a == nil || !a.Active {
 			return false
 		}
-		if proOnly && !a.IsPro() {
+		if tierFilter == "pro" && !a.IsPro() {
+			return false
+		}
+		if tierFilter == "free" && a.IsPro() {
 			return false
 		}
 		return true
@@ -327,14 +330,17 @@ func (s *Store) pickAccount(attempt int, proOnly bool) *Account {
 	return nil
 }
 
-// activeCount returns the number of active accounts, optionally filtered by proOnly.
-func (s *Store) activeCount(proOnly bool) int {
+// activeCount returns the number of active accounts, optionally filtered by tierFilter ("pro", "free", or "").
+func (s *Store) activeCount(tierFilter string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	count := 0
 	for _, a := range s.Accounts {
 		if a.Active {
-			if proOnly && !a.IsPro() {
+			if tierFilter == "pro" && !a.IsPro() {
+				continue
+			}
+			if tierFilter == "free" && a.IsPro() {
 				continue
 			}
 			count++
@@ -345,7 +351,7 @@ func (s *Store) activeCount(proOnly bool) int {
 
 // pickRoundRobin returns the next active account (wrapper for pickAccount).
 func (s *Store) pickRoundRobin() *Account {
-	return s.pickAccount(0, false)
+	return s.pickAccount(0, "")
 }
 
 func (s *Store) byID(id string) *Account {
