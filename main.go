@@ -985,6 +985,7 @@ type agStreamChunk struct {
 			Content struct {
 				Parts []struct {
 					Text             string        `json:"text"`
+					Thought          bool          `json:"thought,omitempty"`
 					ThoughtSignature string        `json:"thoughtSignature,omitempty"`
 					InlineData       *agInlineData `json:"inlineData,omitempty"`
 					FunctionCall     *agFuncCall   `json:"functionCall,omitempty"`
@@ -1141,10 +1142,21 @@ func (f *latexStreamFilter) Flush() string {
 	return out
 }
 
-func sseTranslate(upstream io.Reader, model string, w io.Writer, flusher http.Flusher, approxPrompt int) (*TokenUsage, error) {
+type emptyUpstreamError struct {
+	FinishReason  string
+	FinishMessage string
+	Usage         *TokenUsage
+}
+
+func (e *emptyUpstreamError) Error() string {
+	return fmt.Sprintf("empty upstream response (finishReason=%s msg=%q)", e.FinishReason, e.FinishMessage)
+}
+
+func sseTranslate(upstream io.Reader, model string, w http.ResponseWriter, flusher http.Flusher, approxPrompt int) (*TokenUsage, error) {
 	id := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	created := time.Now().Unix()
 	latexFilter := &latexStreamFilter{}
+	committed := false
 	sendChunk := func(delta map[string]interface{}, finish *string) error {
 		chunk := map[string]interface{}{
 			"id":      id,
@@ -1164,12 +1176,25 @@ func sseTranslate(upstream io.Reader, model string, w io.Writer, flusher http.Fl
 		flusher.Flush()
 		return nil
 	}
-	sendChunk(map[string]interface{}{"role": "assistant"}, nil)
+	ensureCommitted := func() error {
+		if !committed {
+			committed = true
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			if err := sendChunk(map[string]interface{}{"role": "assistant"}, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
 	hasToolCalls := false
 	toolCallIndex := 0
 	var lastUsage *agUsageMetadata
 	outChars := 0
+	lastFinish := ""
+	lastFinishMsg := ""
 
 	handleObj := func(ck *agStreamChunk) (string, error) {
 		if ck.Response.UsageMetadata != nil {
@@ -1179,17 +1204,36 @@ func sseTranslate(upstream io.Reader, model string, w io.Writer, flusher http.Fl
 		}
 
 		for _, cand := range ck.Response.Candidates {
+			if cand.FinishMessage != "" {
+				lastFinishMsg = cand.FinishMessage
+			}
 			for _, p := range cand.Content.Parts {
 				if p.Text != "" {
-					cleaned := latexFilter.Feed(p.Text)
-					if cleaned != "" {
-						outChars += len(cleaned)
-						if err := sendChunk(map[string]interface{}{"content": cleaned}, nil); err != nil {
+					if p.Thought {
+						if err := ensureCommitted(); err != nil {
 							return "", err
+						}
+						outChars += len(p.Text)
+						if err := sendChunk(map[string]interface{}{"reasoning_content": p.Text}, nil); err != nil {
+							return "", err
+						}
+					} else {
+						cleaned := latexFilter.Feed(p.Text)
+						if cleaned != "" {
+							if err := ensureCommitted(); err != nil {
+								return "", err
+							}
+							outChars += len(cleaned)
+							if err := sendChunk(map[string]interface{}{"content": cleaned}, nil); err != nil {
+								return "", err
+							}
 						}
 					}
 				}
 				if p.InlineData != nil && p.InlineData.Data != "" {
+					if err := ensureCommitted(); err != nil {
+						return "", err
+					}
 					imgMd := fmt.Sprintf("\n![image](data:%s;base64,%s)\n", p.InlineData.MimeType, p.InlineData.Data)
 					outChars += len(imgMd)
 					if err := sendChunk(map[string]interface{}{"content": imgMd}, nil); err != nil {
@@ -1197,6 +1241,9 @@ func sseTranslate(upstream io.Reader, model string, w io.Writer, flusher http.Fl
 					}
 				}
 				if p.FunctionCall != nil {
+					if err := ensureCommitted(); err != nil {
+						return "", err
+					}
 					if trailing := latexFilter.Flush(); trailing != "" {
 						outChars += len(trailing)
 						_ = sendChunk(map[string]interface{}{"content": trailing}, nil)
@@ -1246,7 +1293,6 @@ func sseTranslate(upstream io.Reader, model string, w io.Writer, flusher http.Fl
 	br := bufio.NewReaderSize(upstream, 1<<20)
 	first, _ := br.Peek(6)
 	isSSE := strings.HasPrefix(string(first), "data:")
-	lastFinish := ""
 	if isSSE {
 		sc := bufio.NewScanner(br)
 		sc.Buffer(make([]byte, 1024*1024), 8<<20)
@@ -1288,16 +1334,11 @@ func sseTranslate(upstream io.Reader, model string, w io.Writer, flusher http.Fl
 		}
 	}
 	if trailing := latexFilter.Flush(); trailing != "" {
+		if err := ensureCommitted(); err != nil {
+			return nil, err
+		}
 		outChars += len(trailing)
 		_ = sendChunk(map[string]interface{}{"content": trailing}, nil)
-	}
-
-	fr := "stop"
-	if hasToolCalls {
-		fr = "tool_calls"
-	}
-	if lastFinish == "MAX_TOKENS" {
-		fr = "length"
 	}
 
 	tu := &TokenUsage{}
@@ -1309,10 +1350,26 @@ func sseTranslate(upstream io.Reader, model string, w io.Writer, flusher http.Fl
 	} else {
 		tu.Input = approxPrompt
 		tu.Output = outChars / 4
-		if tu.Output < 1 {
+		if committed && tu.Output < 1 {
 			tu.Output = 1
 		}
 		tu.Total = tu.Input + tu.Output
+	}
+
+	if !committed {
+		return tu, &emptyUpstreamError{
+			FinishReason:  lastFinish,
+			FinishMessage: lastFinishMsg,
+			Usage:         tu,
+		}
+	}
+
+	fr := "stop"
+	if hasToolCalls {
+		fr = "tool_calls"
+	}
+	if lastFinish == "MAX_TOKENS" {
+		fr = "length"
 	}
 
 	finalUsageMap := map[string]interface{}{
@@ -1349,18 +1406,27 @@ func sseTranslate(upstream io.Reader, model string, w io.Writer, flusher http.Fl
 }
 
 // nonStreamResponse builds a full OpenAI completion from an antigravity JSON response.
-func nonStreamResponse(body []byte, model string, approxPrompt int) (*TokenUsage, []byte) {
+func nonStreamResponse(body []byte, model string, approxPrompt int) (*TokenUsage, []byte, bool, string) {
 	var ag agStreamChunk
 	json.Unmarshal(body, &ag)
 	var sb strings.Builder
+	var reasoningSb strings.Builder
 	finish := "stop"
+	lastFinish := ""
 	var oaiToolCalls []map[string]interface{}
 	tcIdx := 0
 
 	for _, cand := range ag.Response.Candidates {
+		if cand.FinishReason != "" {
+			lastFinish = cand.FinishReason
+		}
 		for _, p := range cand.Content.Parts {
 			if p.Text != "" {
-				sb.WriteString(p.Text)
+				if p.Thought {
+					reasoningSb.WriteString(p.Text)
+				} else {
+					sb.WriteString(p.Text)
+				}
 			}
 			if p.InlineData != nil && p.InlineData.Data != "" {
 				sb.WriteString(fmt.Sprintf("\n![image](data:%s;base64,%s)\n", p.InlineData.MimeType, p.InlineData.Data))
@@ -1415,6 +1481,10 @@ func nonStreamResponse(body []byte, model string, approxPrompt int) (*TokenUsage
 	if len(oaiToolCalls) > 0 {
 		msg["tool_calls"] = oaiToolCalls
 	}
+	if reasoningSb.Len() > 0 {
+		msg["reasoning_content"] = reasoningSb.String()
+	}
+	isEmpty := sb.Len() == 0 && reasoningSb.Len() == 0 && len(oaiToolCalls) == 0
 
 	tu := &TokenUsage{}
 	var um *agUsageMetadata
@@ -1461,7 +1531,7 @@ func nonStreamResponse(body []byte, model string, approxPrompt int) (*TokenUsage
 		"usage": respUsage,
 	}
 	b, _ := json.Marshal(resp)
-	return tu, b
+	return tu, b, isEmpty, lastFinish
 }
 
 // =====================================================================
@@ -1901,21 +1971,24 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 							continue
 						}
 						if resp2.StatusCode == http.StatusOK {
-							slogf("[retry %d] %s RECOVERED after %s (capacity back)", bi+1, acc.Email, d)
-							slogf("chat OK %s model=%s (req=%s) acc=%s attempt=%d(retry%d)", r.RemoteAddr, reqModel, o.Model, acc.Email, attempt+1, bi+1)
-							store.markUsed(acc)
 							if o.Stream {
-								w.Header().Set("Content-Type", "application/json")
-								w.Header().Set("Cache-Control", "no-cache")
 								flusher, ok2 := w.(http.Flusher)
 								if !ok2 {
 									resp2.Body.Close()
 									http.Error(w, "stream unsupported", http.StatusInternalServerError)
 									return
 								}
-								w.WriteHeader(http.StatusOK)
 								tu, errT := sseTranslate(resp2.Body, o.Model, w, flusher, approxPrompt)
 								resp2.Body.Close()
+								if emptyErr, isEmpty := errT.(*emptyUpstreamError); isEmpty {
+									lastCode = http.StatusBadGateway
+									lastErrBody = fmt.Sprintf(`%q`, emptyErr.Error())
+									slogf("[empty-response] [retry %d] %s returned 200 OK with 0 output (finishReason=%s msg=%q), trying next account", bi+1, acc.Email, emptyErr.FinishReason, emptyErr.FinishMessage)
+									break
+								}
+								slogf("[retry %d] %s RECOVERED after %s (capacity back)", bi+1, acc.Email, d)
+								slogf("chat OK %s model=%s (req=%s) acc=%s attempt=%d(retry%d)", r.RemoteAddr, reqModel, o.Model, acc.Email, attempt+1, bi+1)
+								store.markUsed(acc)
 								if errT == nil && tu != nil && usageTracker != nil {
 									usageTracker.Record(reqModel, acc.Email, keyName, tu, time.Since(startReq).Milliseconds(), 200, comboName)
 								}
@@ -1923,7 +1996,17 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 							}
 							nb2, _ := io.ReadAll(resp2.Body)
 							resp2.Body.Close()
-							tu, outB := nonStreamResponse(nb2, o.Model, approxPrompt)
+							tu, outB, isEmpty, fr := nonStreamResponse(nb2, o.Model, approxPrompt)
+							if isEmpty {
+								lastCode = http.StatusBadGateway
+								lastErrBody = fmt.Sprintf(`"empty upstream response (finishReason=%s)"`, fr)
+								slogf("[empty-response] [retry %d] %s returned 200 OK non-stream with 0 output (finishReason=%s), trying next account", bi+1, acc.Email, fr)
+								break
+							}
+							slogf("[retry %d] %s RECOVERED after %s (capacity back)", bi+1, acc.Email, d)
+							slogf("chat OK %s model=%s (req=%s) acc=%s attempt=%d(retry%d)", r.RemoteAddr, reqModel, o.Model, acc.Email, attempt+1, bi+1)
+							store.markUsed(acc)
+							w.Header().Set("Content-Type", "application/json")
 							w.WriteHeader(http.StatusOK)
 							w.Write(outB)
 							if tu != nil && usageTracker != nil {
@@ -1968,21 +2051,24 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			// Success — stream it out.
-			store.markUsed(acc)
-			slogf("chat OK %s model=%s (req=%s) acc=%s attempt=%d", r.RemoteAddr, reqModel, o.Model, acc.Email, attempt+1)
-			w.Header().Set("Content-Type", "application/json")
+			// Success — stream it out (defer 200 OK commit until first real output token/tool_call).
 			if o.Stream {
-				w.Header().Set("Cache-Control", "no-cache")
 				flusher, ok := w.(http.Flusher)
 				if !ok {
 					resp.Body.Close()
 					http.Error(w, "stream unsupported", http.StatusInternalServerError)
 					return
 				}
-				w.WriteHeader(http.StatusOK)
 				tu, errT := sseTranslate(resp.Body, o.Model, w, flusher, approxPrompt)
 				resp.Body.Close()
+				if emptyErr, isEmpty := errT.(*emptyUpstreamError); isEmpty {
+					lastCode = http.StatusBadGateway
+					lastErrBody = fmt.Sprintf(`%q`, emptyErr.Error())
+					slogf("[empty-response] %s returned 200 OK with 0 output (finishReason=%s msg=%q), trying next account", acc.Email, emptyErr.FinishReason, emptyErr.FinishMessage)
+					continue
+				}
+				store.markUsed(acc)
+				slogf("chat OK %s model=%s (req=%s) acc=%s attempt=%d", r.RemoteAddr, reqModel, o.Model, acc.Email, attempt+1)
 				if errT == nil && tu != nil && usageTracker != nil {
 					usageTracker.Record(reqModel, acc.Email, keyName, tu, time.Since(startReq).Milliseconds(), 200, comboName)
 				}
@@ -1990,7 +2076,16 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 			nb, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			tu, outB := nonStreamResponse(nb, o.Model, approxPrompt)
+			tu, outB, isEmpty, fr := nonStreamResponse(nb, o.Model, approxPrompt)
+			if isEmpty {
+				lastCode = http.StatusBadGateway
+				lastErrBody = fmt.Sprintf(`"empty upstream response (finishReason=%s)"`, fr)
+				slogf("[empty-response] %s returned 200 OK non-stream with 0 output (finishReason=%s), trying next account", acc.Email, fr)
+				continue
+			}
+			store.markUsed(acc)
+			slogf("chat OK %s model=%s (req=%s) acc=%s attempt=%d", r.RemoteAddr, reqModel, o.Model, acc.Email, attempt+1)
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			w.Write(outB)
 			if tu != nil && usageTracker != nil {
