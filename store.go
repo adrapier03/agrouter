@@ -59,7 +59,7 @@ type ComboModel struct {
 	Name               string   `json:"name"`               // Combo model identifier (e.g. "agrouter", "combo-fast")
 	Strategy           string   `json:"strategy"`           // "fallback" | "round-robin" | "random" | "context-threshold"
 	ThresholdTokens    int      `json:"thresholdTokens"`    // Threshold input tokens (default: 200000)
-	ThresholdOverModel string   `json:"thresholdOverModel"` // Model used when tokens >= threshold (e.g. "gemini-3.8-flash-high")
+	ThresholdOverModel string   `json:"thresholdOverModel"` // Model used when tokens >= threshold (e.g. "gemini-4-hydrogen-high")
 	Models             []string `json:"models"`             // ordered list of models (used as default / under threshold)
 	CreatedAt          string   `json:"createdAt"`
 	cursor             int      `json:"-"`
@@ -85,7 +85,7 @@ func (c *ComboModel) resolveModelsLocked(promptTokens int) []string {
 		}
 		overModel := c.ThresholdOverModel
 		if overModel == "" {
-			overModel = "gemini-3.8-flash-high"
+			overModel = "gemini-4-hydrogen-high"
 		}
 
 		if promptTokens >= threshold {
@@ -180,7 +180,7 @@ func loadStore(path string) (*Store, error) {
 				ID:        newID(),
 				Name:      "agrouter",
 				Strategy:  "fallback",
-				Models:    []string{"gemini-3.8-flash-high", "claude-sonnet-4-6"},
+				Models:    []string{"gemini-4-hydrogen-high", "claude-sonnet-4-6"},
 				CreatedAt: time.Now().UTC().Format(time.RFC3339),
 			},
 		}

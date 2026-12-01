@@ -525,13 +525,21 @@ var modelSynonym = map[string]string{
 	"gemini-4-hydrogen":          "gemini-4-hydrogen-medium",
 }
 
-// tieredRe: gemini-3.6/3.7/3.8 flash levels ride on the bare "-tiered" upstream id,
-// with thinking strength as generationConfig.thinkingConfig.thinkingBudget
-// (9router 8499.js format "gemini-budget" + nE mapping).
-var tieredRe = regexp.MustCompile(`^gemini-(3\.[678])-flash-(high|medium|low)$`)
+// gemini4TieredRe: gemini-4 neon/hydrogen levels with thinkingBudget
 var gemini4TieredRe = regexp.MustCompile(`^gemini-4-(neon|hydrogen)-(high|medium|low|xhigh)$`)
 
 var levelBudget = map[string]int{"low": 1024, "medium": 8192, "high": 24576, "xhigh": 32768}
+
+// isDeprecatedGemini3Model returns true for retired Gemini 3.6/3.7/3.8 Flash models
+// that must be blocked from reaching upstream to avoid account flags/suspensions.
+func isDeprecatedGemini3Model(m string) bool {
+	m = strings.ToLower(strings.TrimSpace(m))
+	m = strings.TrimPrefix(m, "ag/")
+	m = strings.TrimPrefix(m, "agr/")
+	return strings.HasPrefix(m, "gemini-3.8-flash") ||
+		strings.HasPrefix(m, "gemini-3.7-flash") ||
+		strings.HasPrefix(m, "gemini-3.6-flash")
+}
 
 // resolveUpstreamModel splits a public id into (wireModel, thinkingBudget).
 // budget nil = don't send thinkingConfig at all.
@@ -552,14 +560,6 @@ func resolveUpstreamModel(m string) (string, *int) {
 	if m == "gemini-4-argon-low" {
 		b := 1024
 		return "gemini-4-argon-low", &b
-	}
-	if m == "gemini-3.8-flash" || m == "gemini-3.7-flash" || m == "gemini-3.6-flash" {
-		b := 24576
-		return m + "-tiered", &b
-	}
-	if mm := tieredRe.FindStringSubmatch(m); mm != nil {
-		b := levelBudget[mm[2]]
-		return fmt.Sprintf("gemini-%s-flash-tiered", mm[1]), &b
 	}
 	if mm := gemini4TieredRe.FindStringSubmatch(m); mm != nil {
 		b := levelBudget[mm[2]]
@@ -1730,6 +1730,16 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 			modelCooldownMu.Unlock()
 		}
 		upstreamModel, thinkingBudget := resolveUpstreamModel(reqModel)
+		if isDeprecatedGemini3Model(reqModel) || isDeprecatedGemini3Model(upstreamModel) {
+			slogf("[deprecated-model-blocked] Blocked deprecated model %s (key=%s)", reqModel, keyName)
+			if comboName != "" && mIdx < len(candidateModels)-1 {
+				continue
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusGone)
+			fmt.Fprintf(w, `{"error":{"message":"Model %s is deprecated and removed from agrouter to protect accounts from flags/suspension. Please switch to gemini-4-hydrogen-medium or gemini-4-hydrogen-high.","type":"model_deprecated"}}`, reqModel)
+			return
+		}
 		if comboName != "" {
 			slogf("[combo %s] (#%d/%d) trying model: %s (upstream: %s)", comboName, mIdx+1, len(candidateModels), reqModel, upstreamModel)
 		}
@@ -2925,7 +2935,7 @@ func handleAccountRotateProxy(w http.ResponseWriter, r *http.Request) {
 
 // probeModel sends a tiny generateContent to verify the account end-to-end.
 func probeModel(a *Account, tok string) (int, string) {
-	tiny := fmt.Sprintf(`{"project":%q,"model":"gemini-3.8-flash-tiered","request":{"contents":[{"role":"user","parts":[{"text":"ping"}]}],"generationConfig":{"maxOutputTokens":16}}}`, a.ProjectID)
+	tiny := fmt.Sprintf(`{"project":%q,"model":"gemini-4-hydrogen-medium","request":{"contents":[{"role":"user","parts":[{"text":"ping"}]}],"generationConfig":{"maxOutputTokens":16}}}`, a.ProjectID)
 	req, _ := http.NewRequest("POST", agHost+"/v1internal:generateContent", strings.NewReader(tiny))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
@@ -4389,9 +4399,6 @@ func handleImagesGenerations(w http.ResponseWriter, r *http.Request) {
 
 func handleModels(w http.ResponseWriter, r *http.Request) {
 	models := []string{
-		"gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
-		"gemini-3.7-flash-high", "gemini-3.7-flash-medium", "gemini-3.7-flash-low",
-		"gemini-3.6-flash-high", "gemini-3.6-flash-medium", "gemini-3.6-flash-low",
 		"gemini-3.5-flash-low", "gemini-3.5-flash-extra-low",
 		"gemini-3-flash-agent", "gemini-pro-agent", "gemini-3.1-pro-low",
 		"gemini-4-argon", "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
@@ -4402,7 +4409,7 @@ func handleModels(w http.ResponseWriter, r *http.Request) {
 		"claude-sonnet-5-5-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-low",
 		"claude-sonnet-4-6", "claude-opus-4-6-thinking", "gpt-oss-120b-medium",
 		"gemini-3.1-flash-image", "imagen-3", "dall-e-3",
-	} // live-tested 2026-08-28/09-02: 3.8-tiered verified live (2026-09-02, not yet in fetchAvailableModels list but callable)
+	}
 	data := []map[string]interface{}{}
 	for _, m := range models {
 		data = append(data, map[string]interface{}{"id": m, "object": "model", "owned_by": "antigravity"})
