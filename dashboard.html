@@ -364,7 +364,6 @@ button.test:disabled{opacity:.5; cursor:wait}
               <option value="gemini-4-hydrogen-medium">gemini-4-hydrogen-medium</option>
               <option value="gemini-4-argon-high">gemini-4-argon-high</option>
               <option value="claude-opus-5-5-high">claude-opus-5-5-high</option>
-              <option value="claude-opus-4-6-thinking">claude-opus-4-6-thinking</option>
             </select>
             <span style="font-size:10px;color:var(--dim)">Saat prompt mencapai/melebihi batas token di atas.</span>
           </div>
@@ -1024,13 +1023,12 @@ async function stopGSuiteOnboard() {
 let availableBaseModels = [
   "claude-opus-5-5-high", "claude-opus-5-5-medium", "claude-opus-5-5-low",
   "claude-sonnet-5-5-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-low",
-  "claude-opus-4-6-thinking", "claude-sonnet-4-6",
   "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low", "gemini-4-argon",
   "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-4-neon-xhigh", "gemini-4-neon",
   "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen",
   "gemini-2.5-pro", "gemini-3-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash-low", "gemini-3.5-flash-extra-low",
   "gemini-3.1-flash-lite", "gemini-pro-agent", "gemini-3-flash-agent", "gemini-3.1-pro-high", "gemini-3.1-pro-low",
-  "gpt-oss-120b-medium", "gemini-3.1-flash-image", "imagen-3", "dall-e-3"
+  "gemini-3.1-flash-image", "imagen-3", "dall-e-3"
 ];
 
 let selectedComboModels = [];

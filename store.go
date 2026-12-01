@@ -180,7 +180,7 @@ func loadStore(path string) (*Store, error) {
 				ID:        newID(),
 				Name:      "agrouter",
 				Strategy:  "fallback",
-				Models:    []string{"gemini-4-hydrogen-high", "claude-sonnet-4-6"},
+				Models:    []string{"gemini-4-hydrogen-high", "gemini-4-hydrogen-medium"},
 				CreatedAt: time.Now().UTC().Format(time.RFC3339),
 			},
 		}
@@ -679,7 +679,7 @@ func (s *Store) rotateAccountsProxy(accountIDs []string) (int, int) {
 const (
 	tokenURL = "https://oauth2.googleapis.com/token"
 	agHost   = "https://daily-cloudcode-pa.googleapis.com"
-	agUA     = "antigravity/cli/1.5.20 (aidev_client; os_type=linux; arch=arm64; cl=1031873201; auth_method=consumer)"
+	agUA     = "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=arm64; cl=1031873201; auth_method=consumer)"
 )
 
 var (
