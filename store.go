@@ -679,7 +679,7 @@ func (s *Store) rotateAccountsProxy(accountIDs []string) (int, int) {
 const (
 	tokenURL = "https://oauth2.googleapis.com/token"
 	agHost   = "https://daily-cloudcode-pa.googleapis.com"
-	agUA     = "antigravity/cli/1.5.1 (aidev_client; os_type=windows; arch=amd64; cl=1014269460; auth_method=consumer)"
+	agUA     = "antigravity/cli/1.5.20 (aidev_client; os_type=linux; arch=arm64; cl=1031873201; auth_method=consumer)"
 )
 
 var (

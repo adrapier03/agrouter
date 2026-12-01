@@ -206,24 +206,29 @@ type agSafetySetting struct {
 // project + model, with the Gemini-style body nested under "request"
 // (9router chunks/318.js transformRequest).
 type agPayload struct {
-	Project   string `json:"project,omitempty"`
-	Model     string `json:"model"`
-	UserAgent string `json:"userAgent,omitempty"`
-	RequestID string `json:"requestId,omitempty"`
-	Request   struct {
+	Project     string `json:"project,omitempty"`
+	Model       string `json:"model"`
+	UserAgent   string `json:"userAgent,omitempty"`
+	RequestType string `json:"requestType,omitempty"`
+	RequestID   string `json:"requestId,omitempty"`
+	Request     struct {
 		Contents          []agContent `json:"contents"`
 		SystemInstruction *struct {
+			Role  string   `json:"role,omitempty"`
 			Parts []agPart `json:"parts"`
 		} `json:"systemInstruction,omitempty"`
 		Tools            []agTool          `json:"tools,omitempty"`
 		SafetySettings   []agSafetySetting `json:"safetySettings,omitempty"`
+		SessionID        string            `json:"sessionId,omitempty"`
 		GenerationConfig struct {
 			MaxOutputTokens    *int     `json:"maxOutputTokens,omitempty"`
 			Temperature        *float64 `json:"temperature,omitempty"`
 			TopP               *float64 `json:"topP,omitempty"`
 			ResponseModalities []string `json:"responseModalities,omitempty"`
 			ThinkingConfig     *struct {
-				ThinkingBudget int `json:"thinkingBudget"`
+				IncludeThoughts bool   `json:"includeThoughts,omitempty"`
+				ThinkingBudget  int    `json:"thinkingBudget,omitempty"`
+				ThinkingLevel   string `json:"thinkingLevel,omitempty"`
 			} `json:"thinkingConfig,omitempty"`
 		} `json:"generationConfig"`
 	} `json:"request"`
@@ -680,7 +685,14 @@ func buildAGRequest(o *oaiRequest, upstreamModel string, thinkingBudget *int, pr
 		step = 1
 	}
 	ag.UserAgent = "antigravity"
+	ag.RequestType = "agent"
 	ag.RequestID = fmt.Sprintf("agent/%s/%d/%s/%d", convID, time.Now().UnixMilli(), trajID, step)
+	hSess := sha256.Sum256([]byte("session:" + sessID))
+	sessNum := int64(0)
+	for i := 0; i < 8; i++ {
+		sessNum = (sessNum << 8) | int64(hSess[i])
+	}
+	ag.Request.SessionID = fmt.Sprintf("%d", sessNum)
 
 	var sys strings.Builder
 
@@ -812,16 +824,19 @@ CRITICAL FORMATTING INSTRUCTION: Do NOT use LaTeX math syntax (such as \xrightar
 
 		systemMarker := "You are an AI assistant. Follow the runtime instructions in the first user message.\n\n" + strings.TrimSpace(noLatexRule)
 		ag.Request.SystemInstruction = &struct {
+			Role  string   `json:"role,omitempty"`
 			Parts []agPart `json:"parts"`
-		}{Parts: []agPart{{Text: systemMarker}}}
+		}{Role: "user", Parts: []agPart{{Text: systemMarker}}}
 	} else if len(sysText) > 0 {
 		ag.Request.SystemInstruction = &struct {
+			Role  string   `json:"role,omitempty"`
 			Parts []agPart `json:"parts"`
-		}{Parts: []agPart{{Text: sysText + noLatexRule}}}
+		}{Role: "user", Parts: []agPart{{Text: sysText + noLatexRule}}}
 	} else {
 		ag.Request.SystemInstruction = &struct {
+			Role  string   `json:"role,omitempty"`
 			Parts []agPart `json:"parts"`
-		}{Parts: []agPart{{Text: strings.TrimSpace(noLatexRule)}}}
+		}{Role: "user", Parts: []agPart{{Text: strings.TrimSpace(noLatexRule)}}}
 	}
 	seenToolNames := make(map[string]bool)
 	for _, t := range o.Tools {
@@ -870,8 +885,10 @@ CRITICAL FORMATTING INSTRUCTION: Do NOT use LaTeX math syntax (such as \xrightar
 	}
 	if thinkingBudget != nil {
 		ag.Request.GenerationConfig.ThinkingConfig = &struct {
-			ThinkingBudget int `json:"thinkingBudget"`
-		}{ThinkingBudget: *thinkingBudget}
+			IncludeThoughts bool   `json:"includeThoughts,omitempty"`
+			ThinkingBudget  int    `json:"thinkingBudget,omitempty"`
+			ThinkingLevel   string `json:"thinkingLevel,omitempty"`
+		}{IncludeThoughts: true, ThinkingBudget: *thinkingBudget}
 	}
 	if upstreamModel == "gemini-3.1-flash-image" {
 		ag.Request.GenerationConfig.ResponseModalities = []string{"TEXT", "IMAGE"}
@@ -2384,15 +2401,12 @@ func detectAccountTier(a *Account) (string, error) {
 	}
 	client := store.clientFor(a)
 	b, _ := json.Marshal(map[string]interface{}{
-		"metadata": map[string]string{"ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"},
-		"mode":     1,
+		"metadata": map[string]string{"ideType": "ANTIGRAVITY"},
 	})
 	req, _ := http.NewRequest("POST", agQuotaHost+"/v1internal:loadCodeAssist", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("User-Agent", agUA)
-	req.Header.Set("X-Client-Name", "antigravity")
-	req.Header.Set("X-Client-Version", "2.23.0")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -3021,8 +3035,6 @@ func fetchAccountQuota(a *Account, tok string) (*quotaSnapshot, error) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("User-Agent", agUA)
-		req.Header.Set("X-Client-Name", "antigravity")
-		req.Header.Set("X-Client-Version", "2.23.0")
 		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err
@@ -3041,8 +3053,7 @@ func fetchAccountQuota(a *Account, tok string) (*quotaSnapshot, error) {
 
 	// Tier/plan
 	lca, err := post("/v1internal:loadCodeAssist", map[string]interface{}{
-		"metadata": map[string]string{"ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"},
-		"mode":     1,
+		"metadata": map[string]string{"ideType": "ANTIGRAVITY"},
 	})
 	if err == nil {
 		if pt, ok := lca["paidTier"].(map[string]interface{}); ok {
@@ -3552,19 +3563,14 @@ func handleOAuthExchange(w http.ResponseWriter, r *http.Request) {
 	projectID := "aicode-consumers"
 	lcaBody := map[string]interface{}{
 		"metadata": map[string]string{
-			"ideType":    "IDE_UNSPECIFIED",
-			"platform":   "PLATFORM_UNSPECIFIED",
-			"pluginType": "GEMINI",
+			"ideType": "ANTIGRAVITY",
 		},
-		"mode": 1,
 	}
 	lcaBytes, _ := json.Marshal(lcaBody)
-	lcaReq, _ := http.NewRequest(http.MethodPost, "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", bytes.NewReader(lcaBytes))
+	lcaReq, _ := http.NewRequest(http.MethodPost, agQuotaHost+"/v1internal:loadCodeAssist", bytes.NewReader(lcaBytes))
 	lcaReq.Header.Set("Authorization", "Bearer "+tr.AccessToken)
 	lcaReq.Header.Set("Content-Type", "application/json")
 	lcaReq.Header.Set("User-Agent", agUA)
-	lcaReq.Header.Set("X-Client-Name", "antigravity")
-	lcaReq.Header.Set("X-Client-Version", "2.23.0")
 	if lcaResp, err := client.Do(lcaReq); err == nil && lcaResp.StatusCode == http.StatusOK {
 		var lcaData struct {
 			Project string `json:"cloudaicompanionProject"`
