@@ -672,14 +672,25 @@ func cleanSchemaNode(node interface{}) interface{} {
 	}
 }
 
-func buildAGRequest(o *oaiRequest, upstreamModel string, thinkingBudget *int, projectID string) []byte {
+func buildAGRequest(o *oaiRequest, upstreamModel string, thinkingBudget *int, projectID string, accID string) []byte {
 	ag := &agPayload{Project: projectID, Model: upstreamModel}
 	sessID := projectID
 	if sessID == "" {
 		sessID = "aicode-consumers"
 	}
-	convID := antigravityUUIDFromSeed("antigravity:conversation:" + sessID)
-	trajID := antigravityUUIDFromSeed(fmt.Sprintf("antigravity:trajectory:%s:%s:agent", sessID, upstreamModel))
+	firstUserText := ""
+	for _, msg := range o.Messages {
+		if msg.Role == "user" {
+			firstUserText = contentToText(msg.Content)
+			break
+		}
+	}
+	if firstUserText == "" && len(o.Messages) > 0 {
+		firstUserText = contentToText(o.Messages[0].Content)
+	}
+	convSeed := accID + "|" + sessID + "|" + firstUserText
+	convID := antigravityUUIDFromSeed("antigravity:conversation:" + convSeed)
+	trajID := antigravityUUIDFromSeed(fmt.Sprintf("antigravity:trajectory:%s:%s:%d:agent", convSeed, upstreamModel, len(o.Messages)))
 	step := len(o.Messages) * 2
 	if step < 1 {
 		step = 1
@@ -687,7 +698,7 @@ func buildAGRequest(o *oaiRequest, upstreamModel string, thinkingBudget *int, pr
 	ag.UserAgent = "antigravity"
 	ag.RequestType = "agent"
 	ag.RequestID = fmt.Sprintf("agent/%s/%d/%s/%d", convID, time.Now().UnixMilli(), trajID, step)
-	hSess := sha256.Sum256([]byte("session:" + sessID))
+	hSess := sha256.Sum256([]byte("session:" + convSeed))
 	sessNum := int64(0)
 	for i := 0; i < 8; i++ {
 		sessNum = (sessNum << 8) | int64(hSess[i])
@@ -1808,7 +1819,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
-			agBody := buildAGRequest(&o, upstreamModel, thinkingBudget, acc.ProjectID)
+			agBody := buildAGRequest(&o, upstreamModel, thinkingBudget, acc.ProjectID, acc.ID)
 			endpointHost := agHost
 			url := endpointHost + "/v1internal:streamGenerateContent?alt=sse"
 			if !o.Stream {
@@ -1905,9 +1916,13 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 					strings.Contains(lastErrBody, "violation of Terms of") ||
 					strings.Contains(lastErrBody, "disabled in this account"))
 
-				if isTosViolation && store.isAutoDeleteDepleted() {
-					if store.removeAccount(acc.ID) {
-						slogf("[auto-prune] Akun %s dihapus otomatis (kena suspend Google: TOS_VIOLATION 403)", acc.Email)
+				if isTosViolation {
+					if store.isAutoDeleteDepleted() {
+						if store.removeAccount(acc.ID) {
+							slogf("[auto-prune] Akun %s dihapus otomatis (kena suspend Google: TOS_VIOLATION 403)", acc.Email)
+						}
+					} else if store.disableAccount(acc.ID) {
+						slogf("[auto-disable] Akun %s dinonaktifkan otomatis (kena 403 TOS_VIOLATION; tetap disimpan untuk banding)", acc.Email)
 					}
 				}
 

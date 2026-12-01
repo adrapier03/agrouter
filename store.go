@@ -387,6 +387,25 @@ func (s *Store) markError(a *Account, msg string) {
 	s.save()
 }
 
+func (s *Store) disableAccount(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.Accounts {
+		if a.ID == id {
+			if !a.Active {
+				return false
+			}
+			a.Active = false
+			if s.AccountRouting == "sticky" {
+				s.stickyCalls = 0
+			}
+			s.save()
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) getAccountRouting() (string, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
