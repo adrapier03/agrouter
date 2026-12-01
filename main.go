@@ -296,7 +296,9 @@ func isGoogleFrontierModel(model string) bool {
 		strings.Contains(m, "argon") ||
 		strings.Contains(m, "hydrogen") ||
 		strings.Contains(m, "carbon") ||
-		strings.Contains(m, "orchestrator")
+		strings.Contains(m, "orchestrator") ||
+		strings.Contains(m, "5-5") ||
+		strings.Contains(m, "5.5")
 }
 
 func sanitizePromptForAntigravity(text string, upstreamModel string) string {
