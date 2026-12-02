@@ -1995,12 +1995,26 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 
 				// Retry strategy:
 				// Capacity overload (503 or 400 MODEL_CAPACITY_EXHAUSTED):
-				// If not in a combo, give edge node time to cool down (3s -> 6s).
+				// If not in a combo, retry on the SAME account repeatedly with a 6-10s delay
+				// (matching Antigravity CLI's 503 retry cadence) before rotating to another account.
 				// If IN a combo with fallback, skip sleep to avoid client-side HTTP timeouts!
 				if isCapacityOverload && comboName == "" {
-					backoffs := []time.Duration{3 * time.Second, 6 * time.Second}
+					backoffs := []time.Duration{
+						6 * time.Second,
+						7 * time.Second,
+						8 * time.Second,
+						9 * time.Second,
+						10 * time.Second,
+						10 * time.Second,
+						10 * time.Second,
+						10 * time.Second,
+					}
 					for bi, d := range backoffs {
-						time.Sleep(d)
+						select {
+						case <-time.After(d):
+						case <-r.Context().Done():
+							return
+						}
 						req2, _ := http.NewRequest("POST", url, bytes.NewReader(agBody))
 						req2.Header.Set("Content-Type", "application/json")
 						req2.Header.Set("Authorization", "Bearer "+tok)
