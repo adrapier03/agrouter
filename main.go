@@ -880,19 +880,27 @@ CRITICAL FORMATTING INSTRUCTION: Do NOT use LaTeX math syntax (such as \xrightar
 		{Category: "HARM_CATEGORY_DANGEROUS_CONTENT", Threshold: "BLOCK_NONE"},
 		{Category: "HARM_CATEGORY_CIVIC_INTEGRITY", Threshold: "BLOCK_NONE"},
 	}
+	maxAllowedOut := 32768
+	defaultOut := 32768
+	if strings.Contains(modelLower, "gemini-4") || strings.Contains(modelLower, "5-5") || strings.Contains(modelLower, "5.5") {
+		maxAllowedOut = 131072
+		defaultOut = 65536
+		if strings.Contains(modelLower, "xhigh") {
+			defaultOut = 131072
+		}
+	}
 	if o.MaxTokens != nil {
 		mt := *o.MaxTokens
-		// Google cap: maxOutputTokens > 32768 → 400 INVALID_ARGUMENT on the SSE path
-		// (verified: 65536 always 400, 32768 always 200). Clamp, don't forward.
-		if mt > 32768 {
-			mt = 32768
+		if mt > maxAllowedOut {
+			mt = maxAllowedOut
+		}
+		// Ensure thinking models (e.g. xhigh=32768) still have room for visible output
+		if thinkingBudget != nil && mt <= *thinkingBudget && maxAllowedOut > *thinkingBudget {
+			mt = maxAllowedOut
 		}
 		ag.Request.GenerationConfig.MaxOutputTokens = &mt
 	} else {
-		// Reasoning models burn hidden thinking tokens from the same budget —
-		// a small/unset max_tokens yields empty content (pitfall: max_tokens starvation).
-		def := 32768
-		ag.Request.GenerationConfig.MaxOutputTokens = &def
+		ag.Request.GenerationConfig.MaxOutputTokens = &defaultOut
 	}
 	if thinkingBudget != nil {
 		ag.Request.GenerationConfig.ThinkingConfig = &struct {
