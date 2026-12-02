@@ -1831,7 +1831,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 			// Wire-accurate identity (9router chunks/4953.js format:antigravity transport):
 			// UA "antigravity/ide/2.1.1 darwin/arm64" + body {project, model, request{...}}.
 			// Verified 200 against daily-cloudcode-pa on 2026-08-28 (GeminiCLI UA → 403 #3501).
-			req.Header.Set("User-Agent", agUA)
+			req.Header.Set("User-Agent", getAGUA())
 			if o.Stream {
 				req.Header.Set("Accept", "text/event-stream")
 			} else {
@@ -1979,7 +1979,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 						req2, _ := http.NewRequest("POST", url, bytes.NewReader(agBody))
 						req2.Header.Set("Content-Type", "application/json")
 						req2.Header.Set("Authorization", "Bearer "+tok)
-						req2.Header.Set("User-Agent", agUA)
+						req2.Header.Set("User-Agent", getAGUA())
 						if o.Stream {
 							req2.Header.Set("Accept", "text/event-stream")
 						} else {
@@ -2401,7 +2401,7 @@ func detectAccountTier(a *Account) (string, error) {
 	req, _ := http.NewRequest("POST", agQuotaHost+"/v1internal:loadCodeAssist", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("User-Agent", agUA)
+	req.Header.Set("User-Agent", getAGUA())
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -2948,7 +2948,7 @@ func probeModel(a *Account, tok string) (int, string) {
 	req, _ := http.NewRequest("POST", agHost+"/v1internal:generateContent", strings.NewReader(tiny))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("User-Agent", agUA)
+	req.Header.Set("User-Agent", getAGUA())
 	resp, err := store.clientFor(a).Do(req)
 	if err != nil {
 		return 0, err.Error()
@@ -2988,6 +2988,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	store.mu.Unlock()
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"service": "agrouter", "accounts": total, "active": active,
+		"agVersion": getAGVersion(), "agUA": getAGUA(),
 		"time": time.Now().UTC().Format(time.RFC3339),
 	})
 }
@@ -3029,7 +3030,7 @@ func fetchAccountQuota(a *Account, tok string) (*quotaSnapshot, error) {
 		req, _ := http.NewRequest("POST", agQuotaHost+path, bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+tok)
-		req.Header.Set("User-Agent", agUA)
+		req.Header.Set("User-Agent", getAGUA())
 		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err
@@ -3565,7 +3566,7 @@ func handleOAuthExchange(w http.ResponseWriter, r *http.Request) {
 	lcaReq, _ := http.NewRequest(http.MethodPost, agQuotaHost+"/v1internal:loadCodeAssist", bytes.NewReader(lcaBytes))
 	lcaReq.Header.Set("Authorization", "Bearer "+tr.AccessToken)
 	lcaReq.Header.Set("Content-Type", "application/json")
-	lcaReq.Header.Set("User-Agent", agUA)
+	lcaReq.Header.Set("User-Agent", getAGUA())
 	if lcaResp, err := client.Do(lcaReq); err == nil && lcaResp.StatusCode == http.StatusOK {
 		var lcaData struct {
 			Project string `json:"cloudaicompanionProject"`
@@ -4289,7 +4290,7 @@ func handleImagesGenerations(w http.ResponseWriter, r *http.Request) {
 		}
 		upReq.Header.Set("Content-Type", "application/json")
 		upReq.Header.Set("Authorization", "Bearer "+tok)
-		upReq.Header.Set("User-Agent", agUA)
+		upReq.Header.Set("User-Agent", getAGUA())
 		upReq.Header.Set("X-Goog-Api-Client", "google-genai/0.1.1 gl-node/24.18.0")
 
 		resp, err := httpClient.Do(upReq)
@@ -4444,6 +4445,7 @@ func main() {
 	}
 	s.ensurePerms()
 	store = s
+	go startAGVersionWatcher()
 
 	var errU error
 	usageTracker, errU = initUsageTracker(usageFile, logFile)

@@ -5,10 +5,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -696,10 +698,110 @@ func (s *Store) rotateAccountsProxy(accountIDs []string) (int, int) {
 // =====================================================================
 
 const (
-	tokenURL = "https://oauth2.googleapis.com/token"
-	agHost   = "https://daily-cloudcode-pa.googleapis.com"
-	agUA     = "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=arm64; cl=1031873201; auth_method=consumer)"
+	tokenURL     = "https://oauth2.googleapis.com/token"
+	agHost       = "https://daily-cloudcode-pa.googleapis.com"
+	agReleaseURL = "https://github.com/google-antigravity/antigravity-cli/releases/latest"
 )
+
+var (
+	agUAMu    sync.RWMutex
+	agVersion = "1.5.21"
+	agUA      = formatAGUA(agVersion)
+)
+
+func formatAGUA(ver string) string {
+	return fmt.Sprintf("antigravity/cli/%s (aidev_client; os_type=linux; arch=arm64; cl=1031873201; auth_method=consumer)", ver)
+}
+
+func getAGUA() string {
+	agUAMu.RLock()
+	defer agUAMu.RUnlock()
+	return agUA
+}
+
+func getAGVersion() string {
+	agUAMu.RLock()
+	defer agUAMu.RUnlock()
+	return agVersion
+}
+
+func parseSemverParts(v string) ([3]int, bool) {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return [3]int{}, false
+	}
+	var out [3]int
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return [3]int{}, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+func isNewerSemver(candidate, current string) bool {
+	a, okA := parseSemverParts(candidate)
+	b, okB := parseSemverParts(current)
+	if !okA || !okB {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			return a[i] > b[i]
+		}
+	}
+	return false
+}
+
+func syncAGVersionFromGitHub() {
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Head(agReleaseURL)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		return
+	}
+	const marker = "/releases/tag/"
+	idx := strings.LastIndex(loc, marker)
+	if idx < 0 {
+		return
+	}
+	latest := strings.TrimPrefix(strings.TrimSpace(loc[idx+len(marker):]), "v")
+	if _, ok := parseSemverParts(latest); !ok {
+		return
+	}
+	agUAMu.Lock()
+	defer agUAMu.Unlock()
+	if isNewerSemver(latest, agVersion) {
+		oldVer := agVersion
+		agVersion = latest
+		agUA = formatAGUA(latest)
+		log.Printf("[ag-version-sync] Updated Antigravity CLI User-Agent: %s -> %s", oldVer, latest)
+	}
+}
+
+func startAGVersionWatcher() {
+	syncAGVersionFromGitHub()
+	ticker := time.NewTicker(1 * time.Hour)
+	defer ticker.Stop()
+	for range ticker.C {
+		syncAGVersionFromGitHub()
+	}
+}
 
 var (
 	agClientID     = getEnv("AG_CLIENT_ID", "1071006060591-tmhssin2h21lcre235vtolojh4g403ep"+"."+"apps.googleusercontent.com")
