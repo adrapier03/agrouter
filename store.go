@@ -150,12 +150,17 @@ type Store struct {
 	APIKeys            []*APIKey     `json:"apiKeys,omitempty"`
 	AutoDeleteDepleted bool          `json:"autoDeleteDepleted"`
 	AutoDeleteMode     string        `json:"autoDeleteMode,omitempty"` // "both" | "gemini" | "claude"
-	AccountRouting     string        `json:"accountRouting,omitempty"` // "round-robin" | "sticky"
-	StickyCallLimit    int           `json:"stickyCallLimit,omitempty"` // 0 = unlimited / s/d habis, >0 = ganti tiap N calls
-	Combos             []*ComboModel `json:"combos,omitempty"`
-	ProxyPools         []*ProxyPool  `json:"proxyPools,omitempty"`
-	rr                 int           // round-robin cursor
-	stickyCalls        int           // calls served by current sticky account
+	AccountRouting        string        `json:"accountRouting,omitempty"` // "round-robin" | "sticky"
+	StickyCallLimit       int           `json:"stickyCallLimit,omitempty"` // 0 = unlimited / s/d habis, >0 = ganti tiap N calls
+	AccountSwitchDelaySec *int          `json:"accountSwitchDelaySec,omitempty"`
+	Combos                []*ComboModel `json:"combos,omitempty"`
+	ProxyPools            []*ProxyPool  `json:"proxyPools,omitempty"`
+	rr                    int           // round-robin cursor
+	stickyCalls           int           // calls served by current sticky account
+	rrByTier              map[string]int
+	stickyByTier          map[string]int
+	lastServedAccByTier   map[string]string
+	lastServedAtByTier    map[string]time.Time
 }
 
 func loadStore(path string) (*Store, error) {
@@ -176,6 +181,14 @@ func loadStore(path string) (*Store, error) {
 	if s.AccountRouting == "" {
 		s.AccountRouting = "round-robin"
 	}
+	if s.AccountSwitchDelaySec == nil {
+		def := 60
+		s.AccountSwitchDelaySec = &def
+	}
+	s.rrByTier = make(map[string]int)
+	s.stickyByTier = make(map[string]int)
+	s.lastServedAccByTier = make(map[string]string)
+	s.lastServedAtByTier = make(map[string]time.Time)
 	if len(s.Combos) == 0 {
 		s.Combos = []*ComboModel{
 			{
@@ -200,9 +213,10 @@ type storeSnapshot struct {
 	APIKeys            []*APIKey     `json:"apiKeys,omitempty"`
 	AutoDeleteDepleted bool          `json:"autoDeleteDepleted"`
 	AutoDeleteMode     string        `json:"autoDeleteMode,omitempty"`
-	AccountRouting     string        `json:"accountRouting,omitempty"`
-	StickyCallLimit    int           `json:"stickyCallLimit,omitempty"`
-	Combos             []*ComboModel `json:"combos,omitempty"`
+	AccountRouting        string        `json:"accountRouting,omitempty"`
+	StickyCallLimit       int           `json:"stickyCallLimit,omitempty"`
+	AccountSwitchDelaySec *int          `json:"accountSwitchDelaySec,omitempty"`
+	Combos                []*ComboModel `json:"combos,omitempty"`
 	ProxyPools         []*ProxyPool  `json:"proxyPools,omitempty"`
 }
 
@@ -238,9 +252,10 @@ func (s *Store) save() error {
 		APIKeys:            keys,
 		AutoDeleteDepleted: s.AutoDeleteDepleted,
 		AutoDeleteMode:     s.AutoDeleteMode,
-		AccountRouting:     s.AccountRouting,
-		StickyCallLimit:    s.StickyCallLimit,
-		Combos:             combos,
+		AccountRouting:        s.AccountRouting,
+		StickyCallLimit:       s.StickyCallLimit,
+		AccountSwitchDelaySec: s.AccountSwitchDelaySec,
+		Combos:                combos,
 		ProxyPools:         pools,
 	}
 
@@ -303,29 +318,38 @@ func (s *Store) pickAccount(attempt int, tierFilter string) *Account {
 		return true
 	}
 
-	// In sticky mode on first attempt: reuse current account if active, matches filter, and within limit
+	if s.rrByTier == nil {
+		s.rrByTier = make(map[string]int)
+	}
+	if s.stickyByTier == nil {
+		s.stickyByTier = make(map[string]int)
+	}
+
+	// In sticky mode on first attempt: reuse current tier account if active, matches filter, and within limit
 	if strategy == "sticky" && attempt == 0 {
-		idx := s.rr % n
+		idx := s.rrByTier[tierFilter] % n
 		if idx < 0 {
 			idx += n
 		}
 		a := s.Accounts[idx]
 		if matches(a) {
-			if s.StickyCallLimit <= 0 || s.stickyCalls < s.StickyCallLimit {
+			if s.StickyCallLimit <= 0 || s.stickyByTier[tierFilter] < s.StickyCallLimit {
 				return a
 			}
-			s.stickyCalls = 0
+			s.stickyByTier[tierFilter] = 0
 		} else {
-			s.stickyCalls = 0
+			s.stickyByTier[tierFilter] = 0
 		}
 	}
 
 	// Round-robin mode OR retry (attempt > 0) OR sticky limit reached / inactive:
+	cur := s.rrByTier[tierFilter]
 	for i := 0; i < n; i++ {
-		s.rr = (s.rr + 1) % n
-		a := s.Accounts[s.rr]
+		cur = (cur + 1) % n
+		a := s.Accounts[cur]
 		if matches(a) {
-			s.stickyCalls = 0
+			s.rrByTier[tierFilter] = cur
+			s.stickyByTier[tierFilter] = 0
 			return a
 		}
 	}
@@ -368,14 +392,82 @@ func (s *Store) byID(id string) *Account {
 }
 
 func (s *Store) markUsed(a *Account) {
+	s.markUsedTier(a, "")
+}
+
+func (s *Store) markUsedTier(a *Account, tierFilter string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a.LastUsedAt = time.Now().UTC().Format(time.RFC3339)
+	now := time.Now().UTC()
+	a.LastUsedAt = now.Format(time.RFC3339)
 	a.ReqCount++
 	if s.AccountRouting == "sticky" {
-		s.stickyCalls++
+		if s.stickyByTier == nil {
+			s.stickyByTier = make(map[string]int)
+		}
+		s.stickyByTier[tierFilter]++
 	}
+	if s.lastServedAccByTier == nil {
+		s.lastServedAccByTier = make(map[string]string)
+	}
+	if s.lastServedAtByTier == nil {
+		s.lastServedAtByTier = make(map[string]time.Time)
+	}
+	s.lastServedAccByTier[tierFilter] = a.ID
+	s.lastServedAtByTier[tierFilter] = now
 	s.save()
+}
+
+func (s *Store) getSwitchDelaySec() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.AccountSwitchDelaySec == nil {
+		return 60
+	}
+	return *s.AccountSwitchDelaySec
+}
+
+func (s *Store) setSwitchDelaySec(sec int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sec < 0 {
+		sec = 0
+	}
+	s.AccountSwitchDelaySec = &sec
+	s.save()
+}
+
+func (s *Store) switchDelayFor(accID, tierFilter string) (time.Duration, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sec := 60
+	if s.AccountSwitchDelaySec != nil {
+		sec = *s.AccountSwitchDelaySec
+	}
+	if sec <= 0 || s.lastServedAccByTier == nil {
+		return 0, ""
+	}
+	prevID := s.lastServedAccByTier[tierFilter]
+	if prevID == "" || prevID == accID {
+		return 0, ""
+	}
+	prevAt := s.lastServedAtByTier[tierFilter]
+	if prevAt.IsZero() {
+		return 0, ""
+	}
+	elapsed := time.Since(prevAt)
+	target := time.Duration(sec) * time.Second
+	if elapsed >= target {
+		return 0, ""
+	}
+	prevEmail := prevID
+	for _, a := range s.Accounts {
+		if a.ID == prevID {
+			prevEmail = a.Email
+			break
+		}
+	}
+	return target - elapsed, prevEmail
 }
 
 func (s *Store) markError(a *Account, msg string) {
@@ -427,7 +519,9 @@ func (s *Store) setAccountRouting(strategy string, limit int) {
 	if limit >= 0 {
 		s.StickyCallLimit = limit
 	}
-	s.stickyCalls = 0
+	for k := range s.stickyByTier {
+		s.stickyByTier[k] = 0
+	}
 	s.save()
 }
 

@@ -1776,6 +1776,9 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 		if tierFilter == "" {
 			tierFilter = requiredAccountTier(reqModel)
 		}
+		if tierFilter == "" && store.activeCount("free") > 0 {
+			tierFilter = "free"
+		}
 		maxAttempts := store.activeCount(tierFilter)
 		if maxAttempts == 0 {
 			if tierFilter == "pro" {
@@ -1808,6 +1811,16 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			attempted[acc.ID] = true
+			if attempt == 0 {
+				if waitDur, prevEmail := store.switchDelayFor(acc.ID, tierFilter); waitDur > 0 {
+					slogf("[account-switch-delay] tier=%s switching %s -> %s, waiting %s before upstream call", tierFilter, prevEmail, acc.Email, waitDur.Round(time.Millisecond))
+					select {
+					case <-time.After(waitDur):
+					case <-r.Context().Done():
+						return
+					}
+				}
+			}
 			tok, err := store.ensureToken(acc)
 			if err != nil {
 				slogf("[attempt %d] %s token refresh failed: %v", attempt, acc.Email, err)
@@ -2010,7 +2023,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 								}
 								slogf("[retry %d] %s RECOVERED after %s (capacity back)", bi+1, acc.Email, d)
 								slogf("chat OK %s model=%s (req=%s) acc=%s attempt=%d(retry%d)", r.RemoteAddr, reqModel, o.Model, acc.Email, attempt+1, bi+1)
-								store.markUsed(acc)
+								store.markUsedTier(acc, tierFilter)
 								if errT == nil && tu != nil && usageTracker != nil {
 									usageTracker.Record(reqModel, acc.Email, keyName, tu, time.Since(startReq).Milliseconds(), 200, comboName)
 								}
@@ -2027,7 +2040,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 							}
 							slogf("[retry %d] %s RECOVERED after %s (capacity back)", bi+1, acc.Email, d)
 							slogf("chat OK %s model=%s (req=%s) acc=%s attempt=%d(retry%d)", r.RemoteAddr, reqModel, o.Model, acc.Email, attempt+1, bi+1)
-							store.markUsed(acc)
+							store.markUsedTier(acc, tierFilter)
 							w.Header().Set("Content-Type", "application/json")
 							w.WriteHeader(http.StatusOK)
 							w.Write(outB)
@@ -2089,7 +2102,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 					slogf("[empty-response] %s returned 200 OK with 0 output (finishReason=%s msg=%q), trying next account", acc.Email, emptyErr.FinishReason, emptyErr.FinishMessage)
 					continue
 				}
-				store.markUsed(acc)
+				store.markUsedTier(acc, tierFilter)
 				slogf("chat OK %s model=%s (req=%s) acc=%s attempt=%d", r.RemoteAddr, reqModel, o.Model, acc.Email, attempt+1)
 				if errT == nil && tu != nil && usageTracker != nil {
 					usageTracker.Record(reqModel, acc.Email, keyName, tu, time.Since(startReq).Milliseconds(), 200, comboName)
@@ -2105,7 +2118,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 				slogf("[empty-response] %s returned 200 OK non-stream with 0 output (finishReason=%s), trying next account", acc.Email, fr)
 				continue
 			}
-			store.markUsed(acc)
+			store.markUsedTier(acc, tierFilter)
 			slogf("chat OK %s model=%s (req=%s) acc=%s attempt=%d", r.RemoteAddr, reqModel, o.Model, acc.Email, attempt+1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
@@ -2565,18 +2578,21 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		autoDel, mode := store.getAutoDeleteConfig()
 		routing, stickyLimit := store.getAccountRouting()
+		switchDelay := store.getSwitchDelaySec()
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"autoDeleteDepleted": autoDel,
-			"autoDeleteMode":     mode,
-			"accountRouting":     routing,
-			"stickyCallLimit":    stickyLimit,
+			"autoDeleteDepleted":    autoDel,
+			"autoDeleteMode":        mode,
+			"accountRouting":        routing,
+			"stickyCallLimit":       stickyLimit,
+			"accountSwitchDelaySec": switchDelay,
 		})
 	case http.MethodPost:
 		var in struct {
-			AutoDeleteDepleted *bool   `json:"autoDeleteDepleted"`
-			AutoDeleteMode     *string `json:"autoDeleteMode"`
-			AccountRouting     *string `json:"accountRouting"`
-			StickyCallLimit    *int    `json:"stickyCallLimit"`
+			AutoDeleteDepleted    *bool   `json:"autoDeleteDepleted"`
+			AutoDeleteMode        *string `json:"autoDeleteMode"`
+			AccountRouting        *string `json:"accountRouting"`
+			StickyCallLimit       *int    `json:"stickyCallLimit"`
+			AccountSwitchDelaySec *int    `json:"accountSwitchDelaySec"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			http.Error(w, `{"error":"bad json"}`, http.StatusBadRequest)
@@ -2598,14 +2614,19 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 			stickyLimit = *in.StickyCallLimit
 		}
 		store.setAccountRouting(routing, stickyLimit)
-		slogf("[settings] accountRouting set to %s (stickyCallLimit=%d)", routing, stickyLimit)
+		if in.AccountSwitchDelaySec != nil {
+			store.setSwitchDelaySec(*in.AccountSwitchDelaySec)
+		}
+		switchDelay := store.getSwitchDelaySec()
+		slogf("[settings] accountRouting set to %s (stickyCallLimit=%d, switchDelaySec=%d)", routing, stickyLimit, switchDelay)
 		slogf("[settings] autoDelete set to enabled=%v, mode=%s", autoDel, mode)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"ok":                 true,
-			"autoDeleteDepleted": autoDel,
-			"autoDeleteMode":     mode,
-			"accountRouting":     routing,
-			"stickyCallLimit":    stickyLimit,
+			"ok":                    true,
+			"autoDeleteDepleted":    autoDel,
+			"autoDeleteMode":        mode,
+			"accountRouting":        routing,
+			"stickyCallLimit":       stickyLimit,
+			"accountSwitchDelaySec": switchDelay,
 		})
 	default:
 		http.Error(w, `{"error":"GET or POST only"}`, http.StatusMethodNotAllowed)
