@@ -1809,7 +1809,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 		seen400Count := 0
 		seenTimeoutCount := 0
 		for attempt := 0; attempt < maxAttempts; attempt++ {
-			acc := store.pickAccount(attempt, tierFilter)
+			acc := store.pickAccountExcluding(attempt, tierFilter, attempted)
 			if acc == nil {
 				break
 			}
@@ -1867,6 +1867,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 				lastErrBody = err.Error()
 
 				if strings.Contains(err.Error(), "timeout") || strings.Contains(err.Error(), "deadline") {
+					store.setAccountCooldown(acc.ID, 2*time.Minute)
 					seenTimeoutCount++
 					// In a combo, fallback to next model after 2 consecutive timeouts instead of stalling for minutes!
 					if comboName != "" && mIdx < len(candidateModels)-1 && seenTimeoutCount >= 2 {
@@ -1947,6 +1948,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 				}
 
 				if isQuotaExhausted {
+					store.setAccountCooldown(acc.ID, 15*time.Minute)
 					autoDel, mode := store.getAutoDeleteConfig()
 					if autoDel {
 						go func(a *Account, t string, m string, isG bool, isC bool) {
@@ -1987,6 +1989,9 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 				isCapacityOverload := resp.StatusCode == 503 || resp.StatusCode == 529 ||
 					strings.Contains(lastErrBody, "MODEL_CAPACITY_EXHAUSTED") ||
 					strings.Contains(lastErrBody, "OVERLOADED_TOO_MANY_RETRIES_PER_REQUEST")
+				if isCapacityOverload {
+					store.setAccountCooldown(acc.ID, 2*time.Minute)
+				}
 
 				// Retry strategy:
 				// Capacity overload (503 or 400 MODEL_CAPACITY_EXHAUSTED):

@@ -161,6 +161,7 @@ type Store struct {
 	stickyByTier          map[string]int
 	lastServedAccByTier   map[string]string
 	lastServedAtByTier    map[string]time.Time
+	cooldownUntilByAcc    map[string]time.Time
 }
 
 func loadStore(path string) (*Store, error) {
@@ -189,6 +190,7 @@ func loadStore(path string) (*Store, error) {
 	s.stickyByTier = make(map[string]int)
 	s.lastServedAccByTier = make(map[string]string)
 	s.lastServedAtByTier = make(map[string]time.Time)
+	s.cooldownUntilByAcc = make(map[string]time.Time)
 	if len(s.Combos) == 0 {
 		s.Combos = []*ComboModel{
 			{
@@ -290,9 +292,36 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
+func parseLastUsedTime(ts string) time.Time {
+	if ts == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, ts)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+func (s *Store) setAccountCooldown(accID string, d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cooldownUntilByAcc == nil {
+		s.cooldownUntilByAcc = make(map[string]time.Time)
+	}
+	until := time.Now().Add(d)
+	if cur, ok := s.cooldownUntilByAcc[accID]; !ok || until.After(cur) {
+		s.cooldownUntilByAcc[accID] = until
+	}
+}
+
 // pickAccount returns an active account based on the configured AccountRouting strategy.
 // tierFilter can be "pro" (only Pro/Ultra), "free" (only non-Pro), or "" (any active account).
 func (s *Store) pickAccount(attempt int, tierFilter string) *Account {
+	return s.pickAccountExcluding(attempt, tierFilter, nil)
+}
+
+func (s *Store) pickAccountExcluding(attempt int, tierFilter string, exclude map[string]bool) *Account {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := len(s.Accounts)
@@ -309,6 +338,9 @@ func (s *Store) pickAccount(attempt int, tierFilter string) *Account {
 		if a == nil || !a.Active {
 			return false
 		}
+		if exclude != nil && exclude[a.ID] {
+			return false
+		}
 		if tierFilter == "pro" && !a.IsPro() {
 			return false
 		}
@@ -318,6 +350,18 @@ func (s *Store) pickAccount(attempt int, tierFilter string) *Account {
 		return true
 	}
 
+	now := time.Now()
+	isCoolingDown := func(accID string) (bool, time.Time) {
+		if s.cooldownUntilByAcc == nil {
+			return false, time.Time{}
+		}
+		until, ok := s.cooldownUntilByAcc[accID]
+		if !ok || !now.Before(until) {
+			return false, time.Time{}
+		}
+		return true, until
+	}
+
 	if s.rrByTier == nil {
 		s.rrByTier = make(map[string]int)
 	}
@@ -325,14 +369,15 @@ func (s *Store) pickAccount(attempt int, tierFilter string) *Account {
 		s.stickyByTier = make(map[string]int)
 	}
 
-	// In sticky mode on first attempt: reuse current tier account if active, matches filter, and within limit
+	// In sticky mode on first attempt: reuse current tier account if active, matches filter, not cooling down, and within limit
 	if strategy == "sticky" && attempt == 0 {
 		idx := s.rrByTier[tierFilter] % n
 		if idx < 0 {
 			idx += n
 		}
 		a := s.Accounts[idx]
-		if matches(a) {
+		cooling, _ := isCoolingDown(a.ID)
+		if matches(a) && !cooling {
 			if s.StickyCallLimit <= 0 || s.stickyByTier[tierFilter] < s.StickyCallLimit {
 				return a
 			}
@@ -342,16 +387,42 @@ func (s *Store) pickAccount(attempt int, tierFilter string) *Account {
 		}
 	}
 
-	// Round-robin mode OR retry (attempt > 0) OR sticky limit reached / inactive:
-	cur := s.rrByTier[tierFilter]
-	for i := 0; i < n; i++ {
-		cur = (cur + 1) % n
-		a := s.Accounts[cur]
-		if matches(a) {
-			s.rrByTier[tierFilter] = cur
-			s.stickyByTier[tierFilter] = 0
-			return a
+	// Smart LRU selection: always pick the eligible account that has been idle longest (oldest LastUsedAt)
+	// and is NOT in cooldown, so recently used accounts aren't reused anytime soon.
+	bestIdx := -1
+	var bestLastUsed time.Time
+	fallbackIdx := -1
+	var fallbackUntil time.Time
+	var fallbackLastUsed time.Time
+
+	for i, a := range s.Accounts {
+		if !matches(a) {
+			continue
 		}
+		lu := parseLastUsedTime(a.LastUsedAt)
+		cooling, until := isCoolingDown(a.ID)
+		if !cooling {
+			if bestIdx == -1 || lu.Before(bestLastUsed) {
+				bestIdx = i
+				bestLastUsed = lu
+			}
+		} else {
+			if fallbackIdx == -1 || until.Before(fallbackUntil) || (until.Equal(fallbackUntil) && lu.Before(fallbackLastUsed)) {
+				fallbackIdx = i
+				fallbackUntil = until
+				fallbackLastUsed = lu
+			}
+		}
+	}
+
+	chosen := bestIdx
+	if chosen == -1 {
+		chosen = fallbackIdx
+	}
+	if chosen != -1 {
+		s.rrByTier[tierFilter] = chosen
+		s.stickyByTier[tierFilter] = 0
+		return s.Accounts[chosen]
 	}
 	return nil
 }
