@@ -880,14 +880,12 @@ CRITICAL FORMATTING INSTRUCTION: Do NOT use LaTeX math syntax (such as \xrightar
 		{Category: "HARM_CATEGORY_DANGEROUS_CONTENT", Threshold: "BLOCK_NONE"},
 		{Category: "HARM_CATEGORY_CIVIC_INTEGRITY", Threshold: "BLOCK_NONE"},
 	}
+	isNativeAGSpec := strings.Contains(modelLower, "gemini-4") || strings.Contains(modelLower, "5-5") || strings.Contains(modelLower, "5.5")
 	maxAllowedOut := 32768
-	defaultOut := 32768
-	if strings.Contains(modelLower, "gemini-4") || strings.Contains(modelLower, "5-5") || strings.Contains(modelLower, "5.5") {
-		maxAllowedOut = 131072
-		defaultOut = 65536
-		if strings.Contains(modelLower, "xhigh") {
-			defaultOut = 131072
-		}
+	if strings.Contains(modelLower, "gemini-4") {
+		maxAllowedOut = 262144
+	} else if strings.Contains(modelLower, "5-5") || strings.Contains(modelLower, "5.5") {
+		maxAllowedOut = 128000
 	}
 	if o.MaxTokens != nil {
 		mt := *o.MaxTokens
@@ -899,8 +897,9 @@ CRITICAL FORMATTING INSTRUCTION: Do NOT use LaTeX math syntax (such as \xrightar
 			mt = maxAllowedOut
 		}
 		ag.Request.GenerationConfig.MaxOutputTokens = &mt
-	} else {
-		ag.Request.GenerationConfig.MaxOutputTokens = &defaultOut
+	} else if !isNativeAGSpec {
+		def := 32768
+		ag.Request.GenerationConfig.MaxOutputTokens = &def
 	}
 	if thinkingBudget != nil {
 		ag.Request.GenerationConfig.ThinkingConfig = &struct {
